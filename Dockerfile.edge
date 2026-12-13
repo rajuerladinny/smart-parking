@@ -1,0 +1,25 @@
+# Edge camera agent for a device beside the barrier.
+#
+# Raspberry Pi 5 / any arm64 or x86 box (CPU, ONNX or NCNN models):
+#   docker build -f Dockerfile.edge -t smart-parking-edge .
+# NVIDIA Jetson Orin (JetPack 6, TensorRT models), build on the Jetson:
+#   docker build -f Dockerfile.edge --build-arg BASE=ultralytics/ultralytics:latest-jetson-jetpack6 \
+#       --build-arg REQS=requirements.txt -t smart-parking-edge:jetson .
+#   (the Jetson image already ships PyTorch, Ultralytics and TensorRT; PaddleOCR is added below)
+ARG BASE=python:3.12-slim
+FROM ${BASE}
+ARG REQS=requirements-edge.txt
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+COPY requirements*.txt ./
+RUN pip install -r ${REQS}
+RUN pip install "paddleocr>=2.7" "paddlepaddle>=2.6" || \
+    echo "WARNING: no PaddleOCR wheels for this platform; install paddlepaddle for it manually"
+COPY smart_parking ./smart_parking
+COPY config.yaml .
+# outbox (offline buffer) and best frames live here: mount a volume so they survive restarts
+VOLUME ["/app/data", "/app/review_frames"]
+ENTRYPOINT ["python", "-m", "smart_parking", "edge"]
+CMD ["--help"]

@@ -1,0 +1,28 @@
+# Two lanes on one edge device. Each camera gets its own container and outbox.
+#   SMART_PARKING_SERVER=https://parking.example.com SMART_PARKING_API_KEY=spk_... \
+#   docker compose -f docker-compose.edge.yml up -d
+# Create the key on the server with:  python -m smart_parking apikey edge-gate-a
+x-edge: &edge
+  build: {context: ., dockerfile: Dockerfile.edge}
+  restart: unless-stopped
+  environment:
+    SMART_PARKING_API_KEY: ${SMART_PARKING_API_KEY:?set the camera API key}
+  volumes:
+    - ./data:/app/data
+    - ./review_frames:/app/review_frames
+    - ./models:/app/models:ro
+    - ./config.yaml:/app/config.yaml:ro
+  # Jetson: uncomment to give the container the GPU
+  # runtime: nvidia
+
+services:
+  lane-in:
+    <<: *edge
+    command: ["${CAMERA_IN:-rtsp://192.168.1.21/stream1}", "--gate", "entry", "--lane", "Lane 1 (in)",
+              "--server", "${SMART_PARKING_SERVER:?set the server URL}", "--camera-id", "gate-a-in",
+              "--outbox", "data/outbox-in.db"]
+  lane-out:
+    <<: *edge
+    command: ["${CAMERA_OUT:-rtsp://192.168.1.22/stream1}", "--gate", "exit", "--lane", "Lane 2 (out)",
+              "--server", "${SMART_PARKING_SERVER:?set the server URL}", "--camera-id", "gate-a-out",
+              "--outbox", "data/outbox-out.db"]

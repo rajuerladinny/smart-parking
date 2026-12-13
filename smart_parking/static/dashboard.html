@@ -38,6 +38,8 @@
   th { color:var(--muted); font-weight:500; }
   .plate { font-family:ui-monospace,Menlo,monospace; font-weight:600; letter-spacing:.04em; background:#fff; color:#111; padding:1px 6px; border-radius:3px; border:1px solid #999; }
   .plate.ev { background:var(--ev); color:#fff; } .plate.commercial { background:#f5cf3a; }
+  .tag.online { background:rgba(47,191,113,.18); color:var(--ok); } .tag.degraded { background:rgba(242,169,59,.18); color:var(--warn); }
+  .tag.dark { background:rgba(239,91,91,.2); color:var(--bad); font-weight:600; }
   .tag { font-size:11px; padding:1px 7px; border-radius:10px; background:var(--line); color:var(--muted); }
   .tag.vip,.tag.pass { background:#3a2f66; color:#c7b8ff; } .tag.reservation { background:#173b5c; color:#9ccaff; }
   input,select,button { font:inherit; color:var(--text); background:#0f1218; border:1px solid var(--line); border-radius:6px; padding:6px 9px; }
@@ -108,6 +110,12 @@
   <section class="panel w4">
     <h2>Lanes today</h2>
     <table><thead><tr><th>Lane</th><th>Gate</th><th>Vehicles</th></tr></thead><tbody id="lanes"></tbody></table>
+  </section>
+
+  <section class="panel w12">
+    <h2>Cameras <span id="camSummary" class="muted" style="font-weight:400"></span></h2>
+    <table><thead><tr><th>Status</th><th>Camera</th><th>Gate / lane</th><th>FPS</th><th>Read rate</th>
+      <th>Vehicles</th><th>Offline buffer</th><th>Last seen</th><th>Version</th></tr></thead><tbody id="cameras"></tbody></table>
   </section>
 
   <section class="panel w5" data-role="attendant">
@@ -488,7 +496,22 @@ async function removeList(type, plate) { try { await api(`/api/lists/${type}/${p
 function alertErr(e) { show('gResult', 'bad', esc(e.message)); }
 
 let pending = null;
-function refresh() { clearTimeout(pending); pending = setTimeout(() => Promise.all([loadStats(), loadParked(), loadReviews(), loadBookings(), loadLists(), loadAccounts(), loadPayments(), loadAdmin()]).catch(console.error), 150); }
+async function loadCameras() {
+  const r = await api('/api/cameras');
+  const cams = r.cameras || [];
+  const dark = cams.filter(c => c.status === 'dark').length;
+  $('camSummary').textContent = cams.length ? `· ${cams.length - dark} of ${cams.length} reporting` +
+    (r.replayed_today ? ` · ${r.replayed_today} event(s) replayed after an outage today` : '') : '';
+  const ago = s => s < 90 ? `${s}s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`;
+  $('cameras').innerHTML = cams.map(c => `<tr><td><span class="tag ${esc(c.status)}">${esc(c.status)}</span></td>
+    <td>${esc(c.camera_id)}</td><td>${esc(c.gate || '-')}${c.lane ? ' / ' + esc(c.lane) : ''}</td>
+    <td>${c.fps == null ? '-' : c.fps.toFixed(1)}</td><td>${c.read_rate == null ? '-' : Math.round(c.read_rate * 100) + '%'}</td>
+    <td>${c.vehicles ?? '-'}</td><td style="color:${c.backlog ? 'var(--warn)' : ''}">${c.backlog ? c.backlog + ' queued' : 'empty'}</td>
+    <td>${ago(c.seconds_since_seen)}</td><td class="muted">${esc(c.version || '')}</td></tr>`).join('')
+    || '<tr><td colspan="9" class="muted">No camera has reported yet. Edge devices and camera workers send a heartbeat every 30 s.</td></tr>';
+}
+
+function refresh() { clearTimeout(pending); pending = setTimeout(() => Promise.all([loadStats(), loadParked(), loadReviews(), loadBookings(), loadLists(), loadAccounts(), loadPayments(), loadAdmin(), loadCameras()]).catch(console.error), 150); }
 
 function connect(after) {
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/events?after=${after}${SITE ? '&site=' + encodeURIComponent(SITE) : ''}`);
@@ -520,6 +543,7 @@ const origAdd = addEvents; addEvents = (ev, f) => { if (ev.length) LAST = Math.m
   refresh(); connect(LAST);
   setInterval(() => { $('clock').textContent = new Date().toLocaleString(); }, 1000);
   setInterval(refresh, 30000);
+  setInterval(() => loadCameras().catch(console.error), 15000);
   loadForecast().catch(console.error); setInterval(() => loadForecast().catch(console.error), 60000);
 })();
 </script>

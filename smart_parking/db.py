@@ -1,10 +1,31 @@
-"""SQLite storage. WAL mode lets the camera workers write while the dashboard reads."""
+"""Storage. SQLite by default (WAL mode lets camera workers write while the dashboard reads);
+PostgreSQL when `database` is a postgresql:// URL, for several servers sharing one database."""
 from __future__ import annotations
 
+import os
 import sqlite3
+import uuid
 from pathlib import Path
+from typing import Optional
 
+from .pg import PgConnection, is_postgres
+
+# tables are created in dependency order (Postgres checks REFERENCES at creation)
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS reservations (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    code           TEXT NOT NULL UNIQUE,
+    plate          TEXT NOT NULL,
+    vehicle_type   TEXT,
+    start_time     TEXT NOT NULL,
+    end_time       TEXT NOT NULL,
+    prepaid_amount REAL NOT NULL DEFAULT 0,
+    status         TEXT NOT NULL DEFAULT 'booked',  -- booked | checked_in | completed | cancelled | expired
+    created_at     TEXT NOT NULL,
+    contact        TEXT
+);
+CREATE INDEX IF NOT EXISTS reservations_plate ON reservations(plate, status);
+
 CREATE TABLE IF NOT EXISTS tickets (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     token            TEXT NOT NULL UNIQUE,
@@ -34,20 +55,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_open_ticket_per_plate
     ON tickets(plate) WHERE status = 'parked';
 CREATE INDEX IF NOT EXISTS tickets_entry_time ON tickets(entry_time);
 
-CREATE TABLE IF NOT EXISTS reservations (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    code           TEXT NOT NULL UNIQUE,
-    plate          TEXT NOT NULL,
-    vehicle_type   TEXT,
-    start_time     TEXT NOT NULL,
-    end_time       TEXT NOT NULL,
-    prepaid_amount REAL NOT NULL DEFAULT 0,
-    status         TEXT NOT NULL DEFAULT 'booked',  -- booked | checked_in | completed | cancelled | expired
-    created_at     TEXT NOT NULL,
-    contact        TEXT
-);
-CREATE INDEX IF NOT EXISTS reservations_plate ON reservations(plate, status);
-
 CREATE TABLE IF NOT EXISTS vehicle_lists (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     plate      TEXT NOT NULL,
@@ -75,6 +82,17 @@ CREATE TABLE IF NOT EXISTS review_queue (
     resolved_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS accounts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL,
+    phone         TEXT,
+    balance       REAL NOT NULL DEFAULT 0,
+    credit_limit  REAL NOT NULL DEFAULT 0,   -- how far below zero auto-pay may go (post-paid)
+    auto_pay      INTEGER NOT NULL DEFAULT 1,
+    active        INTEGER NOT NULL DEFAULT 1,
+    created_at    TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS payments (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     kind           TEXT NOT NULL,           -- payment | refund | topup
@@ -88,17 +106,6 @@ CREATE TABLE IF NOT EXISTS payments (
     created_at     TEXT NOT NULL,
     raw            TEXT,
     UNIQUE(provider, provider_ref)
-);
-
-CREATE TABLE IF NOT EXISTS accounts (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    name          TEXT NOT NULL,
-    phone         TEXT,
-    balance       REAL NOT NULL DEFAULT 0,
-    credit_limit  REAL NOT NULL DEFAULT 0,   -- how far below zero auto-pay may go (post-paid)
-    auto_pay      INTEGER NOT NULL DEFAULT 1,
-    active        INTEGER NOT NULL DEFAULT 1,
-    created_at    TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS account_vehicles (
@@ -142,6 +149,36 @@ CREATE TABLE IF NOT EXISTS events (
     ticket_id INTEGER,
     severity  TEXT NOT NULL DEFAULT 'info'   -- info | warning | alert
 );
+
+-- gate events already applied, keyed by the id the camera gave them, so an
+-- edge device can resend after a network drop without counting a car twice
+CREATE TABLE IF NOT EXISTS gate_events (
+    event_id    TEXT PRIMARY KEY,
+    gate        TEXT NOT NULL,
+    camera_id   TEXT,
+    event_time  TEXT,
+    received_at TEXT NOT NULL,
+    delayed_seconds REAL,
+    response    TEXT NOT NULL            -- JSON returned the first time
+);
+
+CREATE TABLE IF NOT EXISTS cameras (
+    camera_id     TEXT PRIMARY KEY,
+    gate          TEXT,
+    lane          TEXT,
+    last_seen     TEXT NOT NULL,
+    started_at    TEXT,
+    fps           REAL,
+    frames        INTEGER,
+    detections    INTEGER,
+    plates_read   INTEGER,
+    vehicles      INTEGER,
+    backlog       INTEGER,               -- events waiting in the device's offline outbox
+    version       TEXT,
+    address       TEXT,
+    status        TEXT NOT NULL DEFAULT 'online',   -- online | degraded | dark
+    status_since  TEXT
+);
 """
 
 
@@ -153,8 +190,8 @@ MIGRATIONS = {
 }
 
 
-def _migrate(conn: sqlite3.Connection) -> None:
-    for table, cols in MIGRATIONS.items():
+def _migrate(conn: sqlite3.Connection, migrations: dict) -> None:
+    for table, cols in migrations.items():
         have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         for col, kind in cols.items():
             if col not in have:
@@ -162,15 +199,58 @@ def _migrate(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def connect(path: str | Path) -> sqlite3.Connection:
-    """Open (and create if needed) the parking database."""
-    if str(path) != ":memory:":
+def open_db(path: str | Path, schema: str, migrations: Optional[dict] = None):
+    """Open a database for `schema`: a SQLite file / ':memory:', or a postgresql:// URL.
+
+    `path` may be written as env:NAME to read the URL (with its password) from the environment.
+    """
+    from .config import secret
+    path = secret(str(path)) if str(path).startswith("env:") else str(path)
+    if is_postgres(path):
+        return PgConnection(path, schema, migrations)
+    if path == ":memory:" and os.environ.get("SMART_PARKING_TEST_POSTGRES"):
+        # test hook: run the whole suite against PostgreSQL, one fresh schema per database
+        return PgConnection(os.environ["SMART_PARKING_TEST_POSTGRES"], schema, migrations,
+                            namespace=f"t_{uuid.uuid4().hex[:12]}")
+    if path != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=10)
+    conn = sqlite3.connect(path, check_same_thread=False, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    if str(path) != ":memory:":
+    if path != ":memory:":
         conn.execute("PRAGMA journal_mode = WAL")
-    conn.executescript(SCHEMA)
-    _migrate(conn)
+    conn.executescript(schema)
+    _migrate(conn, migrations or {})
     return conn
+
+
+def connect(path: str | Path):
+    """Open (and create if needed) the parking database."""
+    return open_db(path, SCHEMA, MIGRATIONS)
+
+
+def table_order(schema: str = SCHEMA) -> list[str]:
+    import re
+    return re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", schema)
+
+
+def copy_database(src, dst, schema: str = SCHEMA) -> dict[str, int]:
+    """Copy every row (ids included) from one parking database to another, e.g. SQLite to PostgreSQL."""
+    counts = {}
+    for table in table_order(schema):
+        if dst.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]:
+            raise ValueError(f"target table '{table}' is not empty")
+    for table in table_order(schema):
+        rows = src.execute(f"SELECT * FROM {table}").fetchall()
+        counts[table] = len(rows)
+        if not rows:
+            continue
+        cols = list(rows[0].keys())
+        sql = f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})"
+        for r in rows:
+            dst.execute(sql, tuple(r))
+        if isinstance(dst, PgConnection) and "id" in cols:  # move the id sequence past the copied rows
+            dst.execute(f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
+                        f"(SELECT MAX(id) FROM {table}))")
+    dst.commit()
+    return counts

@@ -1,0 +1,3 @@
+# Edge device (Jetson / Raspberry Pi / mini PC): camera pipeline, no dashboard needed
+-r requirements-vision.txt
+onnxruntime>=1.17               # runs exported .onnx models on CPU
