@@ -183,6 +183,29 @@ class ForecastConfig:
 
 
 @dataclass
+class SecurityConfig:
+    auth_required: bool = False          # turn on operator logins + API keys
+    auth_database: str = "data/control.db"   # users, sessions, API keys, audit log (shared by all sites)
+    session_hours: int = 12
+
+
+@dataclass
+class SiteConfig:
+    """One car park in a multi-site deployment. Unset values inherit the top-level config."""
+    id: str
+    name: str
+    database: str
+    capacity: Optional[int] = None
+    upi_vpa: Optional[str] = None
+    frames_dir: Optional[str] = None
+
+    def __post_init__(self):
+        import re
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", self.id):
+            raise ValueError(f"site id '{self.id}' must be lowercase letters, digits, - or _")
+
+
+@dataclass
 class ReportConfig:
     out_dir: str = "reports"
 
@@ -203,9 +226,15 @@ class Config:
     tracking: TrackingConfig = field(default_factory=TrackingConfig)
     forecast: ForecastConfig = field(default_factory=ForecastConfig)
     notifications: NotificationConfig = field(default_factory=NotificationConfig)
+    security: SecurityConfig = field(default_factory=SecurityConfig)
     lanes: list = field(default_factory=list)
+    sites: list = field(default_factory=list)
 
     def __post_init__(self):
+        self.sites = [x if isinstance(x, SiteConfig) else SiteConfig(**x) for x in self.sites or []]
+        ids = [x.id for x in self.sites]
+        if len(ids) != len(set(ids)):
+            raise ValueError("site ids must be unique")
         self.lanes = [l if isinstance(l, LaneConfig) else LaneConfig(**l) for l in self.lanes or []]
         names = [l.name for l in self.lanes]
         if len(names) != len(set(names)):
@@ -223,7 +252,7 @@ def load_config(path: str | Path = "config.yaml") -> Config:
         if f.name not in raw:
             continue
         value = raw[f.name]
-        if isinstance(value, dict) and f.name != "lanes":
+        if isinstance(value, dict) and f.name not in ("lanes", "sites"):
             cls = f.default_factory
             unknown = set(value) - {x.name for x in fields(cls)}
             if unknown:
@@ -234,3 +263,23 @@ def load_config(path: str | Path = "config.yaml") -> Config:
     if unknown:
         raise ValueError(f"Unknown config sections: {sorted(unknown)}")
     return Config(**kwargs)
+
+
+def site_configs(cfg: Config) -> dict[str, Config]:
+    """Per-site configs. Without `sites:` there is a single site called 'main'."""
+    import copy
+
+    if not cfg.sites:
+        return {"main": cfg}
+    out = {}
+    for site in cfg.sites:
+        c = copy.deepcopy(cfg)
+        c.database = site.database
+        c.facility.name = site.name
+        if site.capacity is not None:
+            c.facility.capacity = site.capacity
+        if site.upi_vpa:
+            c.payment.upi_vpa = site.upi_vpa
+        c.frames_dir = site.frames_dir or f"{cfg.frames_dir}/{site.id}"
+        out[site.id] = c
+    return out

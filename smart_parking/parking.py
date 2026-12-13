@@ -50,9 +50,12 @@ def manual_vote(plate: str) -> VoteResult:
 
 
 class ParkingService:
-    def __init__(self, conn: sqlite3.Connection, config: Config):
+    def __init__(self, conn: sqlite3.Connection, config: Config, site_id: str = "main",
+                 multi_site: bool = False):
         self.conn = conn
         self.cfg = config
+        self.site_id = site_id
+        self.multi_site = multi_site
         self.validator = get_validator(config.plates.format)
 
     # ------------------------------------------------------- notifications
@@ -81,7 +84,8 @@ class ParkingService:
         return None
 
     def pay_url(self, token: str) -> str:
-        return f"{self.cfg.payment.public_url.rstrip('/')}/t/{token}"
+        url = f"{self.cfg.payment.public_url.rstrip('/')}/t/{token}"
+        return f"{url}?site={self.site_id}" if self.multi_site else url
 
     # ------------------------------------------------------------------ utils
     def _one(self, sql: str, args=()) -> Optional[dict]:

@@ -86,3 +86,14 @@ forecast:
   horizon_hours: 12
   history_days: 28
   full_threshold: 0.95
+
+security:
+  auth_required: false        # true = operators must log in; cameras use API keys
+  auth_database: data/control.db
+  session_hours: 12
+
+# Several car parks in one deployment (one dashboard with a site switcher).
+# Each site keeps its own database; unset values use the settings above.
+sites: []
+#  - {id: mall,     name: "Phoenix Mall Parking", database: data/mall.db,     capacity: 400}
+#  - {id: hospital, name: "City Hospital Parking", database: data/hospital.db, capacity: 150, upi_vpa: hospital@upi}

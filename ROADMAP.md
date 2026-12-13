@@ -39,17 +39,19 @@ with tests and a working demo.
 - Dashboard panels for accounts, payments, refunds and messages
 - **Still to do:** a real Razorpay sandbox run. The webhook path is covered by tests with signed sample payloads.
 
-## Milestone 5: security and multi-site
-- Operator login with roles: admin, attendant, viewer. Every review decision and manual exit goes into an audit log.
-- API keys for camera workers
-- Several facilities in one deployment, with a site switcher on the dashboard
-- Optional PostgreSQL backend for larger deployments
-- **Done when:** an attendant can resolve reviews but can't change prices, and every action is traceable.
+## ✅ Milestone 5: security and multi-site (done, PR 4)
+- Operator logins with roles (admin, attendant, viewer), scrypt password hashing, HttpOnly SameSite session cookies or bearer tokens, staff limited to particular sites
+- Camera API keys that can only call the gate endpoints, stored hashed and revocable. `process --remote` sends a camera machine's events to a central server.
+- Audit log of every change and every refused attempt: who, when, which site and IP. Failed logins are logged too.
+- Several car parks in one deployment, each with its own database, capacity and UPI ID; a dashboard site switcher; site-aware payment links and webhooks
+- Dashboard login screen, role-aware controls, and admin panels for users, API keys and the audit log
+- **Moved to milestone 6:** an optional PostgreSQL backend. SQLite in WAL mode is fine for one server per site; Postgres matters once several servers share data.
 
-## Milestone 6: edge deployment
+## Milestone 6: edge deployment and scale-out
 - Export the models to ONNX or TensorRT, with benchmarks on Jetson Orin Nano and on a Raspberry Pi 5 with a Hailo accelerator
 - Camera worker runs headless on the device and syncs to a central server, with offline buffering
 - Health monitoring for each camera: FPS, read rate and a warning when a camera goes dark
+- Optional PostgreSQL backend for deployments where several servers share data
 - **Done when:** one edge device runs two lanes in real time and survives a 10-minute network drop with no lost events.
 
 ## Milestone 7: insights

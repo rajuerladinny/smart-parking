@@ -23,6 +23,10 @@ review queue instead of holding up the lane.
 | **Wallet accounts** | Accounts work like FASTag: regular visitors and fleets link their plates and the exit fee is taken from their wallet automatically, so the barrier just opens. Top-ups can be paid online, and an optional credit limit allows post-paid corporate accounts. |
 | **Online payments** | Razorpay payment links take UPI, cards and netbanking. A signed webhook marks the ticket paid and opens the gate. Duplicate deliveries are ignored, and partial or extra payments are flagged. Refunds for cancelled bookings go back through the gateway. |
 | **Notifications** | Sends SMS and WhatsApp messages through Twilio, posts to a webhook (e.g. a Slack or CRM bridge), or writes to the log. Covers booking confirmations, reminders 30 minutes before a booking, exit receipts and payment links, wallet debits and low-balance warnings, and operator alerts for blacklisted cars or a full car park. Messages go through an outbox with retries, so a slow SMS provider never holds up the barrier. |
+| **Operator logins and roles** | Three roles: **viewer** can see the dashboard, **attendant** can also run the gates, take payments, handle reviews and bookings, and **admin** can do everything, including prices, lists, accounts, refunds and users. Passwords are hashed with scrypt, sessions use HttpOnly SameSite cookies, and staff can be limited to particular sites. |
+| **Camera API keys** | Each camera worker gets its own key that can only open gates. Keys are stored hashed and can be revoked. `process --remote URL --api-key …` sends events from a camera machine to a central server. |
+| **Audit log** | Every change records who made it, when, from which IP and for which site, including refused attempts and failed logins. |
+| **Multi-site** | One deployment runs several car parks, each with its own database, capacity and UPI ID. The dashboard has a site switcher, and the API takes `?site=` or an `X-Site` header. |
 | **Review queue** | Low-confidence reads, unreadable plates, fuzzy exit matches and exits with no matching entry all land here. Entry and exit photos show side by side. One click confirms, fixes the plate, or matches the car to a ticket. |
 | **Multi-lane tracking** | ByteTrack keeps an ID on every plate, so one camera can read several cars at once. Lanes are drawn as polygons and marked entry or exit, so a single camera can cover an in lane and an out lane. |
 | **Occupancy forecast** | Predicts the next 12 hours from weekday/hour patterns plus today's trend, with an 80 % range. Warns *"expected full around 14:00"* ahead of time. On simulated history the average error is about 5 cars. |
@@ -81,6 +85,26 @@ notifications:
 
 In the Razorpay dashboard, add a webhook pointing at `https://<your host>/api/payments/webhook/razorpay` for the `payment_link.paid` and `payment.captured` events, using the same secret. Keys never go in the repo.
 
+## Security and multiple sites
+
+```yaml
+security:
+  auth_required: true
+sites:
+  - {id: mall,     name: "Phoenix Mall Parking",  database: data/mall.db,     capacity: 400}
+  - {id: hospital, name: "City Hospital Parking", database: data/hospital.db, capacity: 150}
+```
+
+```bash
+python -m smart_parking user add admin --role admin          # prompts for a password
+python -m smart_parking user add gate1 --role attendant --sites mall
+python -m smart_parking apikey "Mall entry camera"            # prints the key once
+python -m smart_parking process rtsp://cam1 --gate entry --site mall \
+    --remote https://parking.example.com --api-key spk_...
+```
+
+With `serve --demo` and auth on, a demo admin is created with a random password, which is printed in the server console.
+
 ## CLI
 
 ```
@@ -93,6 +117,7 @@ pay TOKEN                 mark paid
 forecast                  occupancy forecast for the next 12 hours
 account NAME --plate --topup   wallet account with auto-pay
 notifications | notify-worker  outbox status / send queued messages
+user add|list / apikey / audit operator logins, camera keys, audit log
 status | reviews | export
 ```
 
@@ -116,6 +141,8 @@ smart_parking/
   payments.py      UPI deep links + QR codes
   gateway.py       Razorpay payment links, webhook verification, refunds
   notifications.py outbox, SMS/WhatsApp (Twilio), webhook, retries
+  auth.py          users, roles, sessions, API keys, audit log, permissions
+  remote.py        camera worker → central server over HTTPS
   api.py           FastAPI REST + WebSocket
   static/          dashboard + mobile ticket page
   demo.py          traffic simulator
@@ -130,4 +157,4 @@ pip install -r requirements-dev.txt && pytest
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md). Coming next: operator logins with roles and an audit log, support for several sites, then edge deployment.
+See [ROADMAP.md](ROADMAP.md). Coming next: edge deployment (ONNX/TensorRT on Jetson or Raspberry Pi, offline buffering, camera health), then insights and pricing recommendations.
