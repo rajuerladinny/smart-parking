@@ -58,7 +58,12 @@ with tests and a working demo.
 - **Tested:** a 3-event outage against a real server process that was stopped and restarted (all replayed, none lost or doubled); two API servers sharing one Postgres database.
 - **Still to measure on hardware:** real FPS on a Jetson Orin Nano and a Raspberry Pi 5 + Hailo, and the 10-minute drop with two live lanes. Run `benchmark` and `edge` on the device; the numbers go here.
 
-## Milestone 7: insights
-- Analytics for revenue per slot-hour, dwell-time distribution, peak demand and no-show rate
-- Pricing recommendations from the forecast, such as raising the peak multiplier on days that fill early
-- Scheduled PDF or email reports
+## ✅ Milestone 7: insights (done, PR 6)
+- Analytics for any period (`insights` command, `GET /api/insights`, Insights panel on the dashboard): revenue per slot-hour, utilisation, collection rate, a day x hour occupancy heatmap, when the car park filled each day, dwell-time distribution with median and 90th percentile, revenue by vehicle type, no-show rate, cars turned away, share of gate events that needed review
+- Pricing and policy recommendations, each with its evidence and the exact config change: raise the price on days that keep filling up (from an hour before they usually fill), drop a peak surcharge that demand doesn't justify, an off-peak rate for empty daytime hours, a shorter booking grace period when no-shows are high, the daily cap, and camera checks when too many reads need review. Nothing is applied automatically.
+- Insights report as PDF and HTML (`/api/reports/insights.pdf`, `insights --pdf/--html`), emailed daily or weekly over SMTP by `serve`. Each period goes out once, even across restarts or several servers.
+
+## Ideas for later
+- Fine-tune the plate model on footage from each site and track read rate per camera over time
+- Elasticity estimates once prices have changed a few times, so recommendations can predict revenue impact
+- Mobile app for regulars: bookings, wallet and passes

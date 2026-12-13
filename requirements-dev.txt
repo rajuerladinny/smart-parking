@@ -1,4 +1,5 @@
 -r requirements.txt
 -r requirements-postgres.txt
+-r requirements-reports.txt
 pytest>=8.0
 httpx>=0.27

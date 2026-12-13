@@ -105,6 +105,24 @@ python -m smart_parking process rtsp://cam1 --gate entry --site mall \
 
 With `serve --demo` and auth on, a demo admin is created with a random password, which is printed in the server console.
 
+## Insights and pricing recommendations
+
+The **Insights** panel (and `python -m smart_parking insights`) covers the last 7, 28 or 90 days:
+revenue per slot-hour, utilisation, a day x hour occupancy heatmap, when the car park filled up,
+how long people stay, no-shows and cars turned away. It then suggests changes with the evidence
+for each, for example *"Fridays fill up: raise the price from 16:00"* with the `peak_hours`
+entry to add. Nothing changes until you edit `config.yaml`.
+
+```bash
+python -m smart_parking insights --pdf insights.pdf --html insights.html
+python -m smart_parking insights --send        # email it now (reports.smtp_* and email_to)
+```
+
+Set `reports.schedule: weekly` (or `daily`) and `serve` emails the PDF + HTML report at
+`reports.send_at`. PDF needs `pip install -r requirements-reports.txt`.
+
+![Insights panel](docs/insights.png)
+
 ## Edge devices and scale-out
 
 Run each gate camera on a small device beside the barrier (Raspberry Pi 5, Jetson Orin, mini PC).
@@ -126,6 +144,8 @@ While offline the barrier follows `edge.offline_entry` (default `open`) and `edg
 **Cameras** panel shows FPS, read rate and buffer size for every device, and a camera that stops
 reporting raises a "camera dark" alert. Docker: `Dockerfile.edge` and `docker-compose.edge.yml`
 (two lanes on one device).
+
+![Cameras panel](docs/cameras.png)
 
 Make the model fast on the device, then measure it:
 
@@ -161,6 +181,7 @@ cameras                   camera health (online / degraded / dark)
 export-model WEIGHTS      ONNX / TensorRT / OpenVINO / NCNN export
 benchmark                 per-stage latency and lanes per device
 copy-db URL               copy data to another database (e.g. PostgreSQL)
+insights [--pdf --send]   analytics, pricing recommendations, PDF/email report
 status | reviews | export
 ```
 
@@ -189,6 +210,8 @@ smart_parking/
   edge.py          edge agent: offline outbox, replay, heartbeats
   health.py        camera heartbeats and "camera dark" alerts
   bench.py         model export + device benchmark
+  insights.py      analytics + pricing recommendations
+  insight_report.py PDF / HTML insights report, scheduled email
   db.py / pg.py    SQLite storage, optional PostgreSQL adapter
   api.py           FastAPI REST + WebSocket
   static/          dashboard + mobile ticket page

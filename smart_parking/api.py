@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from . import auth as authz
-from . import health
+from . import health, insight_report, insights
 from .config import Config, load_config, secret, site_configs
 from .gateway import RazorpayGateway, parse_webhook, verify_signature
 from .db import connect
@@ -574,6 +574,37 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=N
             raise HTTPException(404)
         return PlainTextResponse(run(csv_text, svc.conn, name), media_type="text/csv",
                                  headers={"Content-Disposition": f"attachment; filename={name}.csv"})
+
+    # ---------------------------------------------------------- insights
+    @app.get("/api/insights", tags=["insights"])
+    def insights_view(days: int = Query(28, ge=1, le=366)):
+        a = run(insights.analytics, svc.conn, svc.cfg, None, days)
+        return {"analytics": a, "recommendations": insights.recommendations(svc.conn, svc.cfg, a=a)}
+
+    @app.get("/api/reports/insights.html", tags=["reports"], response_class=HTMLResponse)
+    def insights_html(days: int = Query(28, ge=1, le=366)):
+        a = run(insights.analytics, svc.conn, svc.cfg, None, days)
+        return insight_report.build_html(a, insights.recommendations(svc.conn, svc.cfg, a=a), svc.cfg.facility.name)
+
+    @app.get("/api/reports/insights.pdf", tags=["reports"])
+    def insights_pdf(days: int = Query(28, ge=1, le=366)):
+        a = run(insights.analytics, svc.conn, svc.cfg, None, days)
+        try:
+            pdf = insight_report.build_pdf(a, insights.recommendations(svc.conn, svc.cfg, a=a), svc.cfg.facility.name)
+        except RuntimeError as e:
+            raise HTTPException(501, str(e))
+        return Response(pdf, media_type="application/pdf",
+                        headers={"Content-Disposition": "attachment; filename=parking-insights.pdf"})
+
+    @app.post("/api/reports/insights/send", tags=["reports"])
+    def insights_send():
+        try:
+            to = insight_report.send_report(svc.conn, svc.cfg)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except OSError as e:
+            raise HTTPException(502, f"email failed: {e}")
+        return {"sent_to": to}
 
     # ---------------------------------------------------------- auth & admin
     @app.post("/api/auth/login", tags=["auth"])

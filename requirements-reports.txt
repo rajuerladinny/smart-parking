@@ -1,0 +1,2 @@
+# PDF insights reports (HTML reports and email work without it)
+reportlab>=4.0

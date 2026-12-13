@@ -112,6 +112,30 @@
     <table><thead><tr><th>Lane</th><th>Gate</th><th>Vehicles</th></tr></thead><tbody id="lanes"></tbody></table>
   </section>
 
+
+  <section class="panel w12" id="insightsPanel">
+    <h2>Insights <span id="inPeriod" class="muted" style="font-weight:400"></span>
+      <span style="float:right;font-weight:400;text-transform:none;letter-spacing:0">
+        <select id="inDays" onchange="loadInsights()"><option value="7">7 days</option><option value="28" selected>28 days</option><option value="90">90 days</option></select>
+        <a id="inPdf" href="/api/reports/insights.pdf" style="margin-left:8px">PDF</a> ·
+        <a id="inHtml" href="/api/reports/insights.html" target="_blank">HTML</a>
+        <button data-role="admin" onclick="sendInsights()" style="margin-left:8px">Email now</button>
+        <span id="inSendMsg" class="muted" style="margin-left:6px"></span></span></h2>
+    <div class="kpis" id="inKpis" style="margin-bottom:14px"></div>
+    <div style="display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:18px">
+      <div>
+        <h3 class="muted" style="font-size:12px;margin:0 0 6px">Average occupancy by day and hour <span id="inBusy"></span></h3>
+        <div style="overflow-x:auto"><table id="inHeat" style="border-collapse:separate;border-spacing:2px;width:auto"></table></div>
+        <h3 class="muted" style="font-size:12px;margin:14px 0 6px">How long people stay <span id="inDwellSub"></span></h3>
+        <div id="inDwell"></div>
+      </div>
+      <div>
+        <h3 class="muted" style="font-size:12px;margin:0 0 6px">Recommendations (nothing changes until you edit config.yaml)</h3>
+        <ol id="inRecs" style="padding-left:18px;margin:0"></ol>
+      </div>
+    </div>
+  </section>
+
   <section class="panel w12">
     <h2>Cameras <span id="camSummary" class="muted" style="font-weight:400"></span></h2>
     <table><thead><tr><th>Status</th><th>Camera</th><th>Gate / lane</th><th>FPS</th><th>Read rate</th>
@@ -192,6 +216,7 @@
       <a href="/api/reports/daily_summary.csv">daily_summary.csv</a> ·
       <a href="/api/reports/reservations.csv">reservations.csv</a> ·
       <a href="/api/reports/review_queue.csv">review_queue.csv</a> ·
+      <a href="/api/reports/insights.pdf">insights.pdf</a> ·
       <a href="/docs">API docs</a>
     </div>
   </section>
@@ -496,6 +521,54 @@ async function removeList(type, plate) { try { await api(`/api/lists/${type}/${p
 function alertErr(e) { show('gResult', 'bad', esc(e.message)); }
 
 let pending = null;
+
+const DAYN = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+function heatColor(v) {
+  if (v == null) return 'rgba(255,255,255,.03)';
+  if (v >= 0.9) return 'var(--bad)';
+  return `rgba(79,140,255,${(0.08 + 0.85 * Math.min(v, 1)).toFixed(2)})`;
+}
+const hm = m => m == null ? '-' : `${Math.floor(m / 60)}h ${String(Math.round(m % 60)).padStart(2, '0')}m`;
+async function loadInsights() {
+  const days = $('inDays').value;
+  const r = await api(`/api/insights?days=${days}`), a = r.analytics, recs = r.recommendations;
+  $('inPdf').href = withSite(`/api/reports/insights.pdf?days=${days}`); $('inHtml').href = withSite(`/api/reports/insights.html?days=${days}`);
+  $('inPeriod').textContent = `· ${a.period.start.slice(0, 10)} to ${a.period.end.slice(0, 10)}`;
+  const pct = v => v == null ? '-' : Math.round(v * 100) + '%';
+  const k = [
+    ['Revenue per slot-hour', money(a.revenue.per_slot_hour).replace(/\.00$/, ''), `${money(a.revenue.billed)} billed`],
+    ['Utilisation', pct(a.utilisation), `${a.capacity} slots`],
+    ['Median stay', hm(a.dwell.median_minutes), `90% leave within ${hm(a.dwell.p90_minutes)}`],
+    ['No-show rate', pct(a.bookings.no_show_rate), `${a.bookings.total} bookings`],
+    ['Days that filled up', a.peak.days_full, `${a.turned_away} cars turned away`],
+    ['Needed review', pct(a.review_rate), 'of gate events'],
+  ];
+  $('inKpis').innerHTML = k.map(([l, v, sub]) => `<div class="kpi"><div class="label">${esc(l)}</div><div class="value">${esc(String(v))}</div><div class="sub">${esc(sub)}</div></div>`).join('');
+  const b = a.peak.busiest;
+  $('inBusy').textContent = b ? `· busiest ${b.day} ${String(b.hour).padStart(2, '0')}:00 (${pct(b.share)})` : '';
+  $('inHeat').innerHTML = '<tr><th></th>' + [...Array(24).keys()].map(h => `<th style="font-size:9px;font-weight:400;color:var(--muted);padding:0">${h % 3 ? '' : String(h).padStart(2, '0')}</th>`).join('') + '</tr>' +
+    a.peak.heatmap.map((row, d) => `<tr><th style="font-size:11px;font-weight:400;color:var(--muted);padding:0 6px 0 0;text-align:left">${DAYN[d]}</th>` +
+      row.map((v, h) => `<td title="${DAYN[d]} ${h}:00 · ${v == null ? 'no data' : pct(v)}" style="width:20px;height:16px;padding:0;border:0;border-radius:3px;background:${heatColor(v)}"></td>`).join('') + '</tr>').join('');
+  const most = Math.max(1, ...a.dwell.buckets.map(x => x.vehicles));
+  $('inDwellSub').textContent = `· ${a.exits.toLocaleString()} stays`;
+  $('inDwell').innerHTML = a.dwell.buckets.map(x => `<div style="display:flex;align-items:center;gap:8px;font-size:12px;margin:3px 0">
+    <span style="width:70px;color:var(--muted)">${esc(x.bucket)}</span>
+    <span style="height:12px;border-radius:3px;background:var(--accent);width:${Math.round(x.vehicles / most * 260)}px"></span>
+    <span class="muted">${x.vehicles.toLocaleString()}</span></div>`).join('');
+  const col = {high:'var(--bad)', medium:'var(--warn)', low:'var(--muted)'};
+  const change = c => !c ? '' : Object.entries(c).map(([key, v]) => `${key} → ${typeof v === 'object' ? Object.entries(v).map(([a, b]) => `${a}: ${Array.isArray(b) ? b.join('/') : b}`).join(', ') : v}`).join('; ');
+  $('inRecs').innerHTML = recs.map(r => `<li style="margin-bottom:12px"><b>${esc(r.title)}</b>
+    <span class="tag" style="color:${col[r.priority]}">${esc(r.priority)}</span>
+    <div class="muted" style="font-size:12px;margin-top:2px">${esc(r.detail)}</div>
+    ${r.change ? `<code style="font-size:11px;color:var(--accent)">${esc(change(r.change))}</code>` : ''}</li>`).join('')
+    || '<li class="muted">No changes suggested for this period.</li>';
+}
+async function sendInsights() {
+  $('inSendMsg').textContent = 'sending…';
+  try { const r = await api('/api/reports/insights/send', {method:'POST'}); $('inSendMsg').textContent = `emailed to ${r.sent_to.join(', ')}`; }
+  catch (e) { $('inSendMsg').textContent = String(e.message || e); }
+}
+
 async function loadCameras() {
   const r = await api('/api/cameras');
   const cams = r.cameras || [];
@@ -544,6 +617,7 @@ const origAdd = addEvents; addEvents = (ev, f) => { if (ev.length) LAST = Math.m
   setInterval(() => { $('clock').textContent = new Date().toLocaleString(); }, 1000);
   setInterval(refresh, 30000);
   setInterval(() => loadCameras().catch(console.error), 15000);
+  loadInsights().catch(console.error); setInterval(() => loadInsights().catch(console.error), 300000);
   loadForecast().catch(console.error); setInterval(() => loadForecast().catch(console.error), 60000);
 })();
 </script>

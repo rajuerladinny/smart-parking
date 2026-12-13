@@ -42,7 +42,7 @@ async function load() {
     extra = `<div class="qr"><img src="/api/tickets/${esc(t.token)}/qr.svg${q}" alt="ticket QR"></div><p class="note">Show this if the camera can't read your plate.</p>`;
   } else if (t.payment_status === 'unpaid') {
     status = `<div class="total">${money(t.fee)}</div><div class="status due">Scan with any UPI app to pay</div>`;
-    extra = `<div class="qr"><img src="/api/tickets/${esc(t.token)}/payment-qr.svg${q}" alt="UPI payment QR"></div>
+    extra = `<div class="qr"><img src="/api/tickets/${esc(t.token)}/payment-qr.svg${q}" alt="UPI payment QR" onerror="this.parentNode.outerHTML='<div class=muted style=text-align:center>UPI payments are not set up for this car park. Please pay at the counter.</div>'"></div>
              <p class="note">GPay · PhonePe · Paytm · BHIM</p>
              ${GATEWAY !== 'none' ? '<button onclick="payOnline()">Pay online (UPI, card, netbanking)</button>' : ''}
              ${DEMO ? '<button onclick="pay()" style="background:#6b7280">Simulate payment (demo)</button>' : ''}`;

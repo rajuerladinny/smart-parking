@@ -162,6 +162,15 @@ CREATE TABLE IF NOT EXISTS gate_events (
     response    TEXT NOT NULL            -- JSON returned the first time
 );
 
+CREATE TABLE IF NOT EXISTS report_runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    period_key  TEXT NOT NULL UNIQUE,    -- e.g. weekly:2026-12-14, so each report goes out once
+    created_at  TEXT NOT NULL,
+    status      TEXT NOT NULL,           -- sending | sent | failed
+    recipients  TEXT,
+    error       TEXT
+);
+
 CREATE TABLE IF NOT EXISTS cameras (
     camera_id     TEXT PRIMARY KEY,
     gate          TEXT,

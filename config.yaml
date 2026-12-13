@@ -71,6 +71,17 @@ notifications:
 
 reports:
   out_dir: reports
+  insights_days: 28               # period covered by the insights report
+  schedule: "off"                 # off | daily | weekly: email the insights report (PDF + HTML)
+  send_at: "07:00"
+  weekday: mon                    # for weekly reports
+  email_to: []                    # e.g. [owner@example.com, ops@example.com]
+  smtp_host: ""                   # e.g. smtp.gmail.com
+  smtp_port: 587
+  smtp_user: env:SMTP_USER
+  smtp_password: env:SMTP_PASSWORD
+  smtp_from: ""
+  smtp_starttls: true
 
 # Multi-lane cameras: one camera can watch several lanes. Draw each lane as a
 # polygon in image pixels and mark it entry or exit. Leave empty to use
