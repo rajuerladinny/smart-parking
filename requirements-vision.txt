@@ -1,0 +1,5 @@
+# Camera pipeline: plate detection and OCR
+-r requirements.txt
+ultralytics>=8.1
+paddleocr>=2.7
+paddlepaddle>=2.6

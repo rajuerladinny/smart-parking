@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Parking ticket</title>
+<style>
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:#eef1f6; color:#1b1f27; display:flex; justify-content:center; padding:24px 12px; }
+  .card { background:#fff; width:100%; max-width:380px; border-radius:16px; box-shadow:0 6px 24px rgba(0,0,0,.08); overflow:hidden; }
+  .top { background:#1d4ed8; color:#fff; padding:18px 20px; }
+  .top small { opacity:.8; } .top h1 { margin:2px 0 0; font-size:20px; }
+  .plate { display:inline-block; margin-top:10px; font:700 20px ui-monospace,Menlo,monospace; letter-spacing:.08em; background:#fff; color:#111; padding:3px 10px; border-radius:4px; }
+  .plate.ev { background:#16a34a; color:#fff; }
+  .body { padding:18px 20px; }
+  dl { display:grid; grid-template-columns:auto 1fr; gap:4px 14px; margin:0 0 12px; } dt { color:#6b7280; } dd { margin:0; text-align:right; font-variant-numeric:tabular-nums; }
+  .total { font-size:26px; font-weight:700; text-align:center; margin:8px 0; }
+  .qr { display:flex; justify-content:center; } .qr img { width:220px; height:220px; }
+  .note { text-align:center; color:#6b7280; font-size:13px; }
+  .status { text-align:center; font-weight:600; padding:8px; border-radius:8px; margin:10px 0; }
+  .paid { background:#dcfce7; color:#166534; } .due { background:#fef3c7; color:#92400e; } .parked { background:#dbeafe; color:#1e40af; }
+  button { width:100%; padding:11px; border:0; border-radius:8px; background:#1d4ed8; color:#fff; font:inherit; font-weight:600; cursor:pointer; margin-top:10px; }
+  hr { border:0; border-top:1px dashed #d1d5db; margin:14px 0; }
+</style>
+</head>
+<body>
+<div class="card" id="card"><div class="body">Loading…</div></div>
+<script>
+const token = location.pathname.split('/').pop();
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = s => s ? new Date(s).toLocaleString([], {dateStyle:'medium', timeStyle:'short'}) : '—';
+async function load() {
+  const r = await fetch(`/api/tickets/${encodeURIComponent(token)}`);
+  if (!r.ok) { document.getElementById('card').innerHTML = '<div class="body">Ticket not found.</div>'; return; }
+  const t = await r.json();
+  const money = v => new Intl.NumberFormat('en-IN', {style:'currency', currency:t.currency || 'INR'}).format(v || 0);
+  const fb = t.fee_breakdown || t.estimate || {};
+  let status, extra = '';
+  if (t.status === 'parked') {
+    status = `<div class="status parked">Parked · current estimate ${money(fb.total)}</div>`;
+    extra = `<div class="qr"><img src="/api/tickets/${esc(t.token)}/qr.svg" alt="ticket QR"></div><p class="note">Show this if the camera can't read your plate.</p>`;
+  } else if (t.payment_status === 'unpaid') {
+    status = `<div class="total">${money(t.fee)}</div><div class="status due">Scan with any UPI app to pay</div>`;
+    extra = `<div class="qr"><img src="/api/tickets/${esc(t.token)}/payment-qr.svg" alt="UPI payment QR"></div>
+             <p class="note">GPay · PhonePe · Paytm · BHIM</p><button onclick="pay()">Simulate payment (demo)</button>`;
+  } else {
+    status = `<div class="total">${money(t.fee)}</div><div class="status paid">${t.payment_status === 'free' ? 'No charge' : 'Paid'} · have a safe trip</div>`;
+  }
+  const rows = [['Entry', fmt(t.entry_time)], ['Exit', fmt(t.exit_time)], ['Vehicle', esc(t.vehicle_type)], ['Access', esc(t.access_type)]];
+  if (fb.units) rows.push(['Billed units', fb.units], ['Base', money(fb.base)]);
+  if (fb.peak_surcharge) rows.push(['Peak-hour surcharge', '+' + money(fb.peak_surcharge)]);
+  if (fb.cap_savings) rows.push(['Daily cap', '−' + money(fb.cap_savings)]);
+  if (fb.minimum_adjustment) rows.push(['Minimum fee', '+' + money(fb.minimum_adjustment)]);
+  if (fb.ev_discount) rows.push(['EV discount', '−' + money(fb.ev_discount)]);
+  if (fb.prepaid_credit) rows.push(['Prepaid booking', '−' + money(fb.prepaid_credit)]);
+  document.getElementById('card').innerHTML = `
+    <div class="top"><small>Digital parking ticket</small><h1>${esc(t.token)}</h1>
+      <span class="plate ${t.plate_category === 'ev' ? 'ev' : ''}">${esc(t.plate)}</span></div>
+    <div class="body">${status}<dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>
+      ${(fb.notes || []).length ? `<p class="note">${fb.notes.map(esc).join(' · ')}</p>` : ''}<hr>${extra}</div>`;
+}
+async function pay() {
+  await fetch(`/api/tickets/${encodeURIComponent(token)}/pay`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({payment_ref:'demo-upi'})});
+  load();
+}
+load(); setInterval(load, 15000);
+</script>
+</body>
+</html>

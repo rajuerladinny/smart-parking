@@ -1,0 +1,10 @@
+services:
+  dashboard:
+    build: .
+    ports: ["8000:8000"]
+    volumes:
+      - ./data:/app/data
+      - ./review_frames:/app/review_frames
+      - ./config.yaml:/app/config.yaml:ro
+    # remove --demo to run with real cameras only
+    command: ["python", "-m", "smart_parking", "serve", "--host", "0.0.0.0", "--port", "8000", "--demo"]

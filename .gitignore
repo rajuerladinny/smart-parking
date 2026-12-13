@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+data/
+reports/
+review_frames/
+models/*.pt
+.pytest_cache/
