@@ -1,0 +1,54 @@
+# Smart parking configuration. Times in minutes unless noted; money in `currency`.
+
+database: data/parking.db
+frames_dir: review_frames
+
+facility:
+  name: City Centre Parking
+  capacity: 120               # total slots; entry is refused when full (passes and bookings still get in)
+  timezone_note: local time   # all timestamps are stored in local time
+
+pricing:
+  currency: INR
+  free_minutes: 15            # stays up to this long are free
+  billing_unit_minutes: 60    # chargeable time is rounded up to this unit
+  default_vehicle_type: car
+  vehicle_types:
+    car:   {rate_per_hour: 40, minimum_fee: 20, daily_cap: 300}
+    bike:  {rate_per_hour: 15, minimum_fee: 10, daily_cap: 100}
+    truck: {rate_per_hour: 80, minimum_fee: 40, daily_cap: 600}
+    bus:   {rate_per_hour: 80, minimum_fee: 40, daily_cap: 600}
+  peak_hours:                 # a billing unit starting in a window is multiplied
+    - {days: [mon, tue, wed, thu, fri], start: "08:00", end: "11:00", multiplier: 1.5}
+    - {days: [mon, tue, wed, thu, fri], start: "17:00", end: "20:00", multiplier: 1.5}
+    - {days: [sat, sun], start: "11:00", end: "21:00", multiplier: 1.25}
+  ev_discount_percent: 20     # green-plate (electric) vehicles get this discount
+
+reservations:
+  early_grace_minutes: 30     # a booking can be used this early
+  late_grace_minutes: 60      # and this late; after that it expires
+
+plates:
+  format: india               # india | generic
+  min_confidence: 0.80        # vote share below this is flagged for review
+
+ocr:
+  min_votes: 3
+  max_frames_per_vehicle: 30
+  gap_frames: 15
+
+detector:
+  weights: models/plate_yolo.pt      # YOLO weights trained on licence plates
+  vehicle_weights: yolov8n.pt        # COCO model used to tell car/bike/truck/bus (optional)
+  conf_threshold: 0.4
+  frame_stride: 2
+
+matching:
+  allow_fuzzy_exit: true      # accept a 1-character difference at exit, flagged for review
+
+payment:
+  upi_vpa: parking@upi        # your UPI ID; used to build the payment QR
+  payee_name: City Centre Parking
+
+reports:
+  out_dir: reports

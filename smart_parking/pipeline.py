@@ -1,0 +1,147 @@
+"""Turn a stream of per-frame plate reads into gate events.
+
+Single-lane gate: one vehicle passes the camera at a time. A pass starts with
+the first frame where a plate is read and ends after `gap_frames` frames with
+no plate, or after `max_frames_per_vehicle` reads. During a pass we also vote
+on the vehicle type and the plate colour (EV detection).
+"""
+from __future__ import annotations
+
+from collections import Counter
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Callable, Optional
+
+from .config import Config
+from .parking import Outcome, ParkingService
+from .plates import get_validator
+from .voting import PlateVoter
+
+
+class GatePass:
+    def __init__(self, cfg: Config, gate: str, service: ParkingService,
+                 on_outcome: Optional[Callable[[Outcome], None]] = None):
+        if gate not in ("entry", "exit"):
+            raise ValueError("gate must be 'entry' or 'exit'")
+        self.cfg, self.gate, self.service = cfg, gate, service
+        self.on_outcome = on_outcome or (lambda o: None)
+        self.voter = PlateVoter(get_validator(cfg.plates.format), cfg.ocr.min_votes)
+        self.outcomes: list[Outcome] = []
+        self._reset()
+
+    def _reset(self) -> None:
+        self.voter.reset()
+        self.idle_frames = 0
+        self.best_image: Optional[str] = None
+        self.last_seen: Optional[datetime] = None
+        self.vehicle_types: Counter = Counter()
+        self.categories: Counter = Counter()
+
+    @property
+    def active(self) -> bool:
+        return self.voter.total_reads > 0
+
+    def observe(self, reads: list[tuple[str, float]], ts: datetime, image: Optional[str] = None,
+                vehicle_type: Optional[str] = None, plate_category: Optional[str] = None
+                ) -> Optional[Outcome]:
+        """Feed one processed frame. `reads` are (text, confidence) OCR results."""
+        if reads:
+            for text, conf in reads:
+                self.voter.add(text, conf)
+            if vehicle_type:
+                self.vehicle_types[vehicle_type] += 1
+            if plate_category and plate_category != "unknown":
+                self.categories[plate_category] += 1
+            self.idle_frames = 0
+            self.last_seen = ts
+            if image:
+                self.best_image = image
+            if self.voter.total_reads >= self.cfg.ocr.max_frames_per_vehicle:
+                return self.finish()
+        elif self.active:
+            self.idle_frames += 1
+            if self.idle_frames >= self.cfg.ocr.gap_frames:
+                return self.finish()
+        return None
+
+    def finish(self) -> Optional[Outcome]:
+        if not self.active:
+            return None
+        vote = self.voter.result()
+        ts = self.last_seen or datetime.now()
+        if self.gate == "entry":
+            vtype = self.vehicle_types.most_common(1)[0][0] if self.vehicle_types else None
+            cat = self.categories.most_common(1)[0][0] if self.categories else None
+            outcome = self.service.record_entry(vote, ts, self.best_image, vtype, cat)
+        else:
+            outcome = self.service.record_exit(vote, ts, self.best_image)
+        self.outcomes.append(outcome)
+        self.on_outcome(outcome)
+        self._reset()
+        return outcome
+
+
+def process_video(video: str, gate: str, service: ParkingService, cfg: Config,
+                  start_time: Optional[datetime] = None,
+                  on_outcome: Optional[Callable[[Outcome], None]] = None) -> list[Outcome]:
+    """Run detection + OCR over a video file (or camera index / RTSP URL).
+
+    Event times are `start_time` plus the video timestamp, so a recording can
+    be replayed as if it were live.
+    """
+    import cv2
+
+    from .plate_color import classify_plate_color
+    from .vision import PlateDetector, PlateReader, VehicleClassifier, crop, preprocess
+
+    detector = PlateDetector(cfg.detector.weights, cfg.detector.conf_threshold)
+    classifier = VehicleClassifier(cfg.detector.vehicle_weights) if cfg.detector.vehicle_weights else None
+    reader = PlateReader()
+    gate_pass = GatePass(cfg, gate, service, on_outcome)
+    frames_dir = Path(cfg.frames_dir)
+    frames_dir.mkdir(parents=True, exist_ok=True)
+
+    source = int(video) if str(video).isdigit() else video
+    cap = cv2.VideoCapture(source)
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Cannot open video source '{video}'")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    live = isinstance(source, int) or str(video).startswith(("rtsp://", "http://", "https://"))
+    start_time = start_time or datetime.now().replace(microsecond=0)
+    stride = max(cfg.detector.frame_stride, 1)
+    index, best_conf = 0, -1.0
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            index += 1
+            if index % stride:
+                continue
+            ts = datetime.now().replace(microsecond=0) if live else start_time + timedelta(seconds=index / fps)
+            reads, image, vtype, category = [], None, None, None
+            dets = detector.detect(frame)
+            if dets:
+                raw_crop = crop(frame, dets[0])
+                text, conf = reader.read(preprocess(raw_crop))
+                if text:
+                    reads.append((text, conf))
+                    category = classify_plate_color(raw_crop).category
+                    if classifier and gate == "entry":
+                        vtype = classifier.classify(frame, dets[0])
+                    if not gate_pass.active:
+                        best_conf = -1.0
+                    if conf > best_conf:  # keep the clearest frame of this pass
+                        best_conf = conf
+                        image = str(frames_dir / f"{gate}_{ts:%Y%m%d_%H%M%S}_{index}.jpg")
+                        d = dets[0]
+                        annotated = frame.copy()
+                        cv2.rectangle(annotated, (d.x1, d.y1), (d.x2, d.y2), (0, 255, 0), 2)
+                        cv2.putText(annotated, text, (d.x1, max(d.y1 - 8, 12)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+                        cv2.imwrite(image, annotated)
+            gate_pass.observe(reads, ts, image, vtype, category)
+        gate_pass.finish()
+    finally:
+        cap.release()
+    return gate_pass.outcomes

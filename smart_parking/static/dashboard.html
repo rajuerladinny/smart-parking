@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Parking · Live</title>
+<style>
+  :root { --bg:#0f1218; --panel:#171b23; --line:#262c38; --text:#e6e9ef; --muted:#8a93a6;
+          --accent:#4f8cff; --ok:#2fbf71; --warn:#f2a93b; --bad:#ef5b5b; --ev:#22c38e; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:12px; padding:14px 22px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:17px; margin:0; font-weight:600; }
+  .live { display:inline-flex; align-items:center; gap:6px; color:var(--muted); font-size:12px; }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--ok); box-shadow:0 0 0 0 rgba(47,191,113,.6); animation:pulse 2s infinite; }
+  .dot.off { background:var(--bad); animation:none; }
+  @keyframes pulse { 70% { box-shadow:0 0 0 8px rgba(47,191,113,0); } }
+  #clock { margin-left:auto; color:var(--muted); font-variant-numeric:tabular-nums; }
+  main { padding:18px 22px; display:grid; gap:16px; grid-template-columns:repeat(12,1fr); }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px; min-width:0; }
+  .panel h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:0 0 10px; font-weight:600; }
+  .kpis { grid-column:1/-1; display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; }
+  .kpi { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  .kpi .label { color:var(--muted); font-size:12px; }
+  .kpi .value { font-size:24px; font-weight:600; margin-top:2px; font-variant-numeric:tabular-nums; }
+  .kpi .sub { color:var(--muted); font-size:12px; }
+  .bar { height:6px; background:var(--line); border-radius:3px; margin-top:8px; overflow:hidden; }
+  .bar > div { height:100%; background:var(--accent); transition:width .4s; }
+  .w4 { grid-column:span 4; } .w5 { grid-column:span 5; } .w7 { grid-column:span 7; } .w8 { grid-column:span 8; } .w6 { grid-column:span 6; } .w12 { grid-column:1/-1; }
+  @media (max-width:1000px) { .w4,.w5,.w6,.w7,.w8 { grid-column:1/-1; } }
+  #feed { list-style:none; margin:0; padding:0; max-height:300px; overflow:auto; }
+  #feed li { display:flex; gap:10px; padding:6px 0; border-bottom:1px solid var(--line); font-size:13px; }
+  #feed time { color:var(--muted); font-variant-numeric:tabular-nums; flex:none; }
+  #feed .warning { color:var(--warn); } #feed .alert { color:var(--bad); font-weight:600; }
+  .new { animation:flash 1.2s; } @keyframes flash { from { background:rgba(79,140,255,.25); } }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--muted); font-weight:500; }
+  .plate { font-family:ui-monospace,Menlo,monospace; font-weight:600; letter-spacing:.04em; background:#fff; color:#111; padding:1px 6px; border-radius:3px; border:1px solid #999; }
+  .plate.ev { background:var(--ev); color:#fff; } .plate.commercial { background:#f5cf3a; }
+  .tag { font-size:11px; padding:1px 7px; border-radius:10px; background:var(--line); color:var(--muted); }
+  .tag.vip,.tag.pass { background:#3a2f66; color:#c7b8ff; } .tag.reservation { background:#173b5c; color:#9ccaff; }
+  input,select,button { font:inherit; color:var(--text); background:#0f1218; border:1px solid var(--line); border-radius:6px; padding:6px 9px; }
+  button { background:var(--accent); border-color:var(--accent); color:#fff; cursor:pointer; font-weight:500; }
+  button.ghost { background:transparent; color:var(--text); border-color:var(--line); }
+  button.danger { background:var(--bad); border-color:var(--bad); }
+  button:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:8px; }
+  .result { margin-top:8px; padding:8px 10px; border-radius:6px; background:#0f1218; border:1px solid var(--line); min-height:38px; }
+  .result.ok { border-color:var(--ok); } .result.warn { border-color:var(--warn); } .result.bad { border-color:var(--bad); }
+  .review { display:grid; grid-template-columns:1fr 1fr; gap:8px; border:1px solid var(--line); border-radius:8px; padding:10px; margin-bottom:10px; }
+  .review img { width:100%; border-radius:6px; background:#000; aspect-ratio:16/9; object-fit:cover; }
+  .review .noimg { aspect-ratio:16/9; display:grid; place-items:center; color:var(--muted); border:1px dashed var(--line); border-radius:6px; font-size:12px; }
+  .review .meta { grid-column:1/-1; font-size:13px; }
+  .review .actions { grid-column:1/-1; display:flex; gap:6px; flex-wrap:wrap; }
+  .muted { color:var(--muted); }
+  svg text { fill:var(--muted); font-size:10px; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="facility">Smart Parking</h1>
+  <span class="live"><span class="dot" id="liveDot"></span><span id="liveText">live</span></span>
+  <span id="clock"></span>
+</header>
+<main>
+  <section class="kpis">
+    <div class="kpi"><div class="label">Occupancy</div><div class="value" id="kOcc">–</div><div class="bar"><div id="kOccBar" style="width:0"></div></div><div class="sub" id="kOccSub"></div></div>
+    <div class="kpi"><div class="label">Available now</div><div class="value" id="kAvail">–</div><div class="sub" id="kHeld"></div></div>
+    <div class="kpi"><div class="label">Collected today</div><div class="value" id="kRev">–</div><div class="sub" id="kBilled"></div></div>
+    <div class="kpi"><div class="label">Entries / exits today</div><div class="value" id="kFlow">–</div><div class="sub" id="kStay"></div></div>
+    <div class="kpi"><div class="label">Needs review</div><div class="value" id="kReview">–</div><div class="sub" id="kUnpaid"></div></div>
+    <div class="kpi"><div class="label">EVs parked</div><div class="value" id="kEv">–</div><div class="sub" id="kBook"></div></div>
+  </section>
+
+  <section class="panel w7">
+    <h2>Entries by hour (today)</h2>
+    <svg id="hourly" viewBox="0 0 720 170" width="100%" height="170" role="img" aria-label="Entries by hour"></svg>
+  </section>
+  <section class="panel w5">
+    <h2>Live activity</h2>
+    <ul id="feed"></ul>
+  </section>
+
+  <section class="panel w5">
+    <h2>Gate console</h2>
+    <div class="row">
+      <input id="gPlate" placeholder="Plate e.g. MH12AB1234" size="18">
+      <select id="gType"></select>
+      <label class="muted"><input type="checkbox" id="gEv"> EV (green plate)</label>
+    </div>
+    <div class="row">
+      <button onclick="gate('entry')">Entry</button>
+      <button class="ghost" onclick="gate('exit')">Exit</button>
+    </div>
+    <div class="result" id="gResult"><span class="muted">Type a plate or let the cameras feed this. OCR mix-ups like 0/O and 8/B are fixed automatically.</span></div>
+  </section>
+  <section class="panel w7">
+    <h2>Parked now</h2>
+    <div style="max-height:290px;overflow:auto"><table><thead><tr><th>Plate</th><th>Type</th><th>Access</th><th>Since</th><th>Ticket</th><th></th></tr></thead><tbody id="parked"></tbody></table></div>
+  </section>
+
+  <section class="panel w12">
+    <h2>Review queue · unclear or mismatched plates</h2>
+    <div id="reviews" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(380px,1fr));gap:10px"></div>
+  </section>
+
+  <section class="panel w6">
+    <h2>Pre-book a slot</h2>
+    <div class="row">
+      <input id="bPlate" placeholder="Plate" size="14">
+      <select id="bType"></select>
+    </div>
+    <div class="row">
+      <input id="bStart" type="datetime-local"> → <input id="bEnd" type="datetime-local">
+    </div>
+    <div class="row"><button class="ghost" onclick="quote()">Get price</button><button onclick="book()">Book &amp; prepay</button></div>
+    <div class="result" id="bResult"></div>
+    <table style="margin-top:10px"><thead><tr><th>Code</th><th>Plate</th><th>Window</th><th>Prepaid</th><th>Status</th><th></th></tr></thead><tbody id="bookings"></tbody></table>
+  </section>
+  <section class="panel w6">
+    <h2>Passes, VIP &amp; blacklist</h2>
+    <div class="row">
+      <input id="lPlate" placeholder="Plate" size="14">
+      <select id="lType"><option value="pass">Monthly pass</option><option value="vip">VIP</option><option value="blacklist">Blacklist</option></select>
+      <input id="lTo" type="date" title="Valid until">
+      <input id="lNote" placeholder="Note" size="12">
+      <button onclick="addList()">Add</button>
+    </div>
+    <table><thead><tr><th>Plate</th><th>List</th><th>Valid until</th><th>Note</th><th></th></tr></thead><tbody id="lists"></tbody></table>
+    <h2 style="margin-top:18px">Reports</h2>
+    <div class="row">
+      <a href="/api/reports/tickets.csv">tickets.csv</a> ·
+      <a href="/api/reports/daily_summary.csv">daily_summary.csv</a> ·
+      <a href="/api/reports/reservations.csv">reservations.csv</a> ·
+      <a href="/api/reports/review_queue.csv">review_queue.csv</a> ·
+      <a href="/docs">API docs</a>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let CUR = 'INR';
+const money = v => new Intl.NumberFormat('en-IN', {style:'currency', currency:CUR, maximumFractionDigits:0}).format(v || 0);
+const hhmm = s => s ? s.slice(11,16) : '';
+const plateTag = (p, cat) => `<span class="plate ${esc(cat||'')}">${esc(p)}</span>`;
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts});
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.detail || r.statusText);
+  return body;
+}
+
+function frame(path) {
+  if (!path) return '<div class="noimg">no photo</div>';
+  const name = path.split(/[\\/]/).pop();
+  return `<img src="/frames/${encodeURIComponent(name)}" alt="plate photo" onerror="this.outerHTML='<div class=noimg>photo missing</div>'">`;
+}
+
+async function loadStats() {
+  const s = await api('/api/stats');
+  CUR = s.currency; $('facility').textContent = s.facility;
+  const o = s.occupancy, pct = o.capacity ? Math.round(o.parked / o.capacity * 100) : 0;
+  $('kOcc').textContent = `${pct}%`; $('kOccBar').style.width = pct + '%';
+  $('kOccBar').style.background = pct > 90 ? 'var(--bad)' : pct > 75 ? 'var(--warn)' : 'var(--accent)';
+  $('kOccSub').textContent = `${o.parked} of ${o.capacity} slots`;
+  $('kAvail').textContent = o.available; $('kHeld').textContent = `${o.held_for_bookings} held for bookings`;
+  $('kRev').textContent = money(s.today.revenue_collected); $('kBilled').textContent = `${money(s.today.revenue_billed)} billed`;
+  $('kFlow').textContent = `${s.today.entries} / ${s.today.exits}`; $('kStay').textContent = `avg stay ${Math.round(s.today.avg_stay_minutes)} min`;
+  $('kReview').textContent = s.pending_reviews; $('kReview').style.color = s.pending_reviews ? 'var(--warn)' : '';
+  $('kUnpaid').textContent = `${money(s.unpaid_amount)} unpaid`;
+  $('kEv').textContent = s.ev_parked; $('kBook').textContent = `${s.upcoming_bookings} upcoming bookings`;
+  drawHourly(s.today.entries_by_hour);
+}
+
+function drawHourly(data) {
+  const W = 720, H = 170, pad = 20, bw = (W - pad) / 24, max = Math.max(1, ...data), nowH = new Date().getHours();
+  let svg = '';
+  data.forEach((v, h) => {
+    const bh = (H - 34) * v / max, x = pad + h * bw, y = H - 18 - bh;
+    svg += `<rect x="${x+2}" y="${y}" width="${bw-4}" height="${bh}" rx="2" fill="${h === nowH ? '#4f8cff' : '#33405a'}"><title>${h}:00 – ${v} entries</title></rect>`;
+    if (v) svg += `<text x="${x + bw/2}" y="${y - 3}" text-anchor="middle">${v}</text>`;
+    if (h % 3 === 0) svg += `<text x="${x + bw/2}" y="${H - 4}" text-anchor="middle">${String(h).padStart(2,'0')}</text>`;
+  });
+  $('hourly').innerHTML = svg;
+}
+
+function addEvents(events, fresh) {
+  const feed = $('feed');
+  for (const e of events) {
+    const li = document.createElement('li');
+    if (fresh) li.className = 'new';
+    li.innerHTML = `<time>${hhmm(e.ts)}</time><span class="${esc(e.severity)}">${esc(e.message)}</span>`;
+    feed.prepend(li);
+  }
+  while (feed.children.length > 80) feed.lastChild.remove();
+}
+
+async function loadParked() {
+  const rows = await api('/api/tickets?status=parked&limit=500');
+  $('parked').innerHTML = rows.map(t => `<tr>
+    <td>${plateTag(t.plate, t.plate_category)}</td><td>${esc(t.vehicle_type)}</td>
+    <td><span class="tag ${esc(t.access_type)}">${esc(t.access_type)}</span></td>
+    <td>${hhmm(t.entry_time)} <span class="muted">${esc(t.entry_time.slice(5,10))}</span></td>
+    <td><a href="/t/${esc(t.token)}" target="_blank">${esc(t.token)}</a></td>
+    <td><button class="ghost" onclick="manualExit('${esc(t.token)}')">Exit</button></td></tr>`).join('')
+    || '<tr><td colspan="6" class="muted">No vehicles parked</td></tr>';
+}
+
+async function loadReviews() {
+  const items = await api('/api/reviews');
+  $('reviews').innerHTML = items.map(r => {
+    const t = r.ticket, entryImg = t ? t.entry_image : (r.gate === 'entry' ? r.image_path : null);
+    const exitImg = r.gate === 'exit' ? r.image_path : (t ? t.exit_image : null);
+    const cands = Object.entries(JSON.parse(r.candidates || '{}')).map(([p, w]) => `${esc(p)} (${w})`).join(', ');
+    return `<div class="review">
+      <div><div class="muted" style="font-size:12px">Entry</div>${frame(entryImg)}</div>
+      <div><div class="muted" style="font-size:12px">Exit</div>${frame(exitImg)}</div>
+      <div class="meta"><b>${esc(r.reason.replace(/_/g,' '))}</b> at ${esc(r.gate)} · ${hhmm(r.created_at)}<br>
+        Read: ${r.plate_read ? plateTag(r.plate_read) : '<span class="muted">none</span>'} · raw <code>${esc(r.raw_text)}</code> · confidence ${(r.confidence*100).toFixed(0)}%
+        ${t ? `<br>Ticket ${esc(t.token)} for ${plateTag(t.plate, t.plate_category)}` : ''}
+        ${cands ? `<br><span class="muted">Candidates: ${cands}</span>` : ''}</div>
+      <div class="actions">
+        <button class="ghost" onclick="resolve(${r.id},'confirm')">Looks right</button>
+        ${r.ticket_id ? `<input id="rp${r.id}" placeholder="Correct plate" size="12"><button class="ghost" onclick="resolve(${r.id},'correct_plate')">Fix plate</button>` : ''}
+        ${r.reason === 'no_matching_entry' || r.reason === 'unreadable_plate' && r.gate === 'exit' ? `<input id="rt${r.id}" placeholder="Ticket PK-…" size="12"><button class="ghost" onclick="resolve(${r.id},'match_ticket')">Match ticket</button>` : ''}
+        <button class="ghost" onclick="resolve(${r.id},'dismiss')">Dismiss</button>
+      </div></div>`;
+  }).join('') || '<div class="muted">Nothing to review 🎉</div>';
+}
+
+async function loadBookings() {
+  const rows = (await api('/api/reservations')).slice(0, 12);
+  $('bookings').innerHTML = rows.map(b => `<tr><td>${esc(b.code)}</td><td>${plateTag(b.plate)}</td>
+    <td>${esc(b.start_time.slice(5,10))} ${hhmm(b.start_time)}–${hhmm(b.end_time)}</td><td>${money(b.prepaid_amount)}</td>
+    <td><span class="tag">${esc(b.status)}</span></td>
+    <td>${b.status === 'booked' ? `<button class="ghost" onclick="cancelBooking('${esc(b.code)}')">Cancel</button>` : ''}</td></tr>`).join('')
+    || '<tr><td colspan="6" class="muted">No bookings</td></tr>';
+}
+
+async function loadLists() {
+  const rows = await api('/api/lists');
+  $('lists').innerHTML = rows.map(l => `<tr><td>${plateTag(l.plate)}</td><td><span class="tag ${esc(l.list_type)}">${esc(l.list_type)}</span></td>
+    <td>${esc((l.valid_to || '—').slice(0,10))}</td><td>${esc(l.note)}</td>
+    <td><button class="ghost" onclick="removeList('${esc(l.list_type)}','${esc(l.plate)}')">Remove</button></td></tr>`).join('')
+    || '<tr><td colspan="5" class="muted">Empty</td></tr>';
+}
+
+function show(id, cls, html) { const el = $(id); el.className = 'result ' + cls; el.innerHTML = html; }
+
+async function gate(kind) {
+  const plate = $('gPlate').value.trim();
+  if (!plate) return show('gResult', 'warn', 'Enter a plate first');
+  try {
+    const body = {plate};
+    if (kind === 'entry') { body.vehicle_type = $('gType').value; if ($('gEv').checked) body.plate_category = 'ev'; }
+    const r = await api(`/api/gate/${kind}`, {method:'POST', body:JSON.stringify(body)});
+    let html = `<b>${r.gate_open ? '🟢 Gate open' : '🔴 Gate closed'}</b> · ${esc(r.message)}`;
+    if (r.fee && r.fee.total) html += `<br><span class="muted">${r.fee.units} unit(s): base ${money(r.fee.base)}, peak +${money(r.fee.peak_surcharge)}${r.fee.ev_discount ? `, EV −${money(r.fee.ev_discount)}` : ''}${r.fee.prepaid_credit ? `, prepaid −${money(r.fee.prepaid_credit)}` : ''}${r.fee.cap_savings ? `, cap −${money(r.fee.cap_savings)}` : ''}</span>`;
+    if (r.pay_url) html += `<br><a href="${r.pay_url}" target="_blank">Open UPI payment QR</a> · <button class="ghost" onclick="markPaid('${esc(r.ticket.token)}')">Mark paid</button>`;
+    show('gResult', r.gate_open ? 'ok' : r.status === 'awaiting_payment' ? 'warn' : 'bad', html);
+    refresh();
+  } catch (e) { show('gResult', 'bad', esc(e.message)); }
+}
+
+async function markPaid(token) {
+  try { await api(`/api/tickets/${token}/pay`, {method:'POST', body:JSON.stringify({payment_ref:'counter'})});
+        show('gResult', 'ok', `🟢 Paid · gate open for ${esc(token)}`); refresh(); }
+  catch (e) { show('gResult', 'bad', esc(e.message)); }
+}
+async function manualExit(token) {
+  try { const r = await api(`/api/tickets/${token}/manual-exit`, {method:'POST'});
+        show('gResult', r.gate_open ? 'ok' : 'warn', esc(r.message) + (r.pay_url ? ` · <a href="${r.pay_url}" target="_blank">pay</a> · <button class="ghost" onclick="markPaid('${esc(token)}')">Mark paid</button>` : '')); refresh(); }
+  catch (e) { alertErr(e); }
+}
+async function resolve(id, action) {
+  const body = {action};
+  if (action === 'correct_plate') body.plate = $('rp' + id).value;
+  if (action === 'match_ticket') body.token = $('rt' + id).value;
+  try { await api(`/api/reviews/${id}/resolve`, {method:'POST', body:JSON.stringify(body)}); refresh(); }
+  catch (e) { alertErr(e); }
+}
+function bookingBody() { return {plate:$('bPlate').value, vehicle_type:$('bType').value, start:$('bStart').value, end:$('bEnd').value}; }
+async function quote() {
+  try { const b = bookingBody(); const q = await api('/api/quote', {method:'POST', body:JSON.stringify({start:b.start, end:b.end, vehicle_type:b.vehicle_type})});
+        show('bResult', 'ok', `Price: <b>${money(q.total)}</b> <span class="muted">(${q.units} unit(s), peak +${money(q.peak_surcharge)}${q.notes.length ? ' · ' + esc(q.notes.join(', ')) : ''})</span>`); }
+  catch (e) { show('bResult', 'bad', esc(e.message)); }
+}
+async function book() {
+  try { const r = await api('/api/reservations', {method:'POST', body:JSON.stringify(bookingBody())});
+        show('bResult', 'ok', `Booked <b>${esc(r.code)}</b> · prepaid ${money(r.prepaid_amount)}. The gate recognises the plate, no code needed.`); refresh(); }
+  catch (e) { show('bResult', 'bad', esc(e.message)); }
+}
+async function cancelBooking(code) { try { await api(`/api/reservations/${code}`, {method:'DELETE'}); refresh(); } catch (e) { alertErr(e); } }
+async function addList() {
+  const to = $('lTo').value;
+  try { await api('/api/lists', {method:'POST', body:JSON.stringify({plate:$('lPlate').value, list_type:$('lType').value, valid_to: to ? to + 'T23:59:59' : null, note:$('lNote').value})}); refresh(); }
+  catch (e) { alertErr(e); }
+}
+async function removeList(type, plate) { try { await api(`/api/lists/${type}/${plate}`, {method:'DELETE'}); refresh(); } catch (e) { alertErr(e); } }
+function alertErr(e) { show('gResult', 'bad', esc(e.message)); }
+
+let pending = null;
+function refresh() { clearTimeout(pending); pending = setTimeout(() => Promise.all([loadStats(), loadParked(), loadReviews(), loadBookings(), loadLists()]).catch(console.error), 150); }
+
+function connect(after) {
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/events?after=${after}`);
+  ws.onopen = () => { $('liveDot').className = 'dot'; $('liveText').textContent = 'live'; };
+  ws.onmessage = m => { addEvents(JSON.parse(m.data).events, true); refresh(); };
+  ws.onclose = () => { $('liveDot').className = 'dot off'; $('liveText').textContent = 'reconnecting…'; setTimeout(() => connect(lastId()), 3000); };
+}
+let LAST = 0; const lastId = () => LAST;
+const origAdd = addEvents; addEvents = (ev, f) => { if (ev.length) LAST = Math.max(LAST, ev[ev.length-1].id); origAdd(ev, f); };
+
+(async function init() {
+  const p = await api('/api/config/pricing');
+  const opts = Object.keys(p.vehicle_types).map(t => `<option>${esc(t)}</option>`).join('');
+  $('gType').innerHTML = opts; $('bType').innerHTML = opts;
+  const pad = n => String(n).padStart(2, '0'), d = new Date(Date.now() + 3600e3), e = new Date(Date.now() + 4 * 3600e3);
+  const fmt = x => `${x.getFullYear()}-${pad(x.getMonth()+1)}-${pad(x.getDate())}T${pad(x.getHours())}:00`;
+  $('bStart').value = fmt(d); $('bEnd').value = fmt(e);
+  const ev = await api('/api/events?limit=50'); addEvents(ev, false);
+  refresh(); connect(LAST);
+  setInterval(() => { $('clock').textContent = new Date().toLocaleString(); }, 1000);
+  setInterval(refresh, 30000);
+})();
+</script>
+</body>
+</html>
