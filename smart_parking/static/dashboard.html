@@ -65,6 +65,7 @@
   <span id="clock"></span>
 </header>
 <main>
+  <div id="fullBanner" class="w12" style="display:none;grid-column:1/-1;padding:10px 14px;border-radius:10px;background:rgba(239,91,91,.12);border:1px solid var(--bad);color:#ffb4b4"></div>
   <section class="kpis">
     <div class="kpi"><div class="label">Occupancy</div><div class="value" id="kOcc">–</div><div class="bar"><div id="kOccBar" style="width:0"></div></div><div class="sub" id="kOccSub"></div></div>
     <div class="kpi"><div class="label">Available now</div><div class="value" id="kAvail">–</div><div class="sub" id="kHeld"></div></div>
@@ -81,6 +82,20 @@
   <section class="panel w5">
     <h2>Live activity</h2>
     <ul id="feed"></ul>
+  </section>
+
+  <section class="panel w8">
+    <h2>Occupancy forecast · next 12 hours</h2>
+    <div id="fcSummary" class="muted" style="margin-bottom:6px"></div>
+    <svg id="forecast" viewBox="0 0 760 200" width="100%" height="200" role="img" aria-label="Occupancy forecast"></svg>
+    <div class="muted" style="font-size:12px;margin-top:4px">
+      <span style="color:var(--accent)">━</span> actual &nbsp; <span style="color:#a78bfa">┅</span> forecast &nbsp;
+      <span style="display:inline-block;width:14px;height:8px;background:rgba(167,139,250,.25)"></span> likely range (80%) &nbsp;
+      <span style="color:var(--bad)">┄</span> capacity</div>
+  </section>
+  <section class="panel w4">
+    <h2>Lanes today</h2>
+    <table><thead><tr><th>Lane</th><th>Gate</th><th>Vehicles</th></tr></thead><tbody id="lanes"></tbody></table>
   </section>
 
   <section class="panel w5">
@@ -174,6 +189,39 @@ async function loadStats() {
   $('kUnpaid').textContent = `${money(s.unpaid_amount)} unpaid`;
   $('kEv').textContent = s.ev_parked; $('kBook').textContent = `${s.upcoming_bookings} upcoming bookings`;
   drawHourly(s.today.entries_by_hour);
+  $('lanes').innerHTML = (s.lanes_today || []).map(l => `<tr><td>${esc(l.lane)}</td><td><span class="tag">${esc(l.gate)}</span></td><td>${l.vehicles}</td></tr>`).join('')
+    || '<tr><td colspan="3" class="muted">No lane data yet</td></tr>';
+}
+
+async function loadForecast() {
+  const f = await api('/api/forecast');
+  const W = 760, H = 200, L = 34, R = 10, T = 10, B = 22;
+  const pts = [...f.recent.map(r => ({t: new Date(r.time), v: r.occupancy})), ...f.points.map(p => ({t: new Date(p.time)}))];
+  const t0 = pts[0].t.getTime(), t1 = pts[pts.length - 1].t.getTime();
+  const x = t => L + (W - L - R) * (new Date(t).getTime() - t0) / Math.max(t1 - t0, 1);
+  const y = v => T + (H - T - B) * (1 - v / f.capacity);
+  let svg = '';
+  for (const g of [0, .25, .5, .75, 1]) {
+    svg += `<line x1="${L}" x2="${W-R}" y1="${y(g*f.capacity)}" y2="${y(g*f.capacity)}" stroke="#262c38"/>`;
+    svg += `<text x="${L-6}" y="${y(g*f.capacity)+3}" text-anchor="end">${Math.round(g*f.capacity)}</text>`;
+  }
+  svg += `<line x1="${L}" x2="${W-R}" y1="${y(f.capacity)}" y2="${y(f.capacity)}" stroke="#ef5b5b" stroke-dasharray="4 4"/>`;
+  const now = f.recent[f.recent.length - 1];
+  const fc = [{time: now.time, predicted: now.occupancy, low: now.occupancy, high: now.occupancy}, ...f.points];
+  svg += `<polygon fill="rgba(167,139,250,.22)" points="${fc.map(p => `${x(p.time)},${y(p.high)}`).join(' ')} ${fc.slice().reverse().map(p => `${x(p.time)},${y(p.low)}`).join(' ')}"/>`;
+  svg += `<polyline fill="none" stroke="#a78bfa" stroke-width="2" stroke-dasharray="5 4" points="${fc.map(p => `${x(p.time)},${y(p.predicted)}`).join(' ')}"/>`;
+  svg += `<polyline fill="none" stroke="#4f8cff" stroke-width="2.5" points="${f.recent.map(r => `${x(r.time)},${y(r.occupancy)}`).join(' ')}"/>`;
+  svg += `<line x1="${x(now.time)}" x2="${x(now.time)}" y1="${T}" y2="${H-B}" stroke="#8a93a6" stroke-dasharray="2 3"/><text x="${x(now.time)+4}" y="${T+10}">now</text>`;
+  f.points.forEach((p, i) => { if (i % 2 === 1) svg += `<text x="${x(p.time)}" y="${H-6}" text-anchor="middle">${p.time.slice(11,16)}</text>`; });
+  f.recent.forEach((r, i) => { if (i % 3 === 0 && i < f.recent.length - 1) svg += `<text x="${x(r.time)}" y="${H-6}" text-anchor="middle">${r.time.slice(11,16)}</text>`; });
+  f.points.forEach(p => { svg += `<circle cx="${x(p.time)}" cy="${y(p.predicted)}" r="6" fill="transparent"><title>${p.time.slice(11,16)}: ~${Math.round(p.predicted)} parked (${Math.round(p.low)}–${Math.round(p.high)})${p.bookings ? `, ${p.bookings} booked` : ''}</title></circle>`; });
+  $('forecast').innerHTML = svg;
+  const peak = f.peak ? `Peak ≈ ${Math.round(f.peak.predicted)} at ${f.peak.time.slice(11,16)}` : '';
+  const basis = f.method === 'profile' ? `based on ${f.history_days} days of history` : 'not enough history yet; extrapolating the last 2 hours';
+  $('fcSummary').textContent = `${peak} · ${basis}`;
+  const b = $('fullBanner');
+  if (f.full_at) { b.style.display = 'block'; b.innerHTML = `⚠️ <b>Expected to be full around ${f.full_at.slice(11,16)}.</b> Consider opening overflow parking or raising peak pricing.`; }
+  else b.style.display = 'none';
 }
 
 function drawHourly(data) {
@@ -326,6 +374,7 @@ const origAdd = addEvents; addEvents = (ev, f) => { if (ev.length) LAST = Math.m
   refresh(); connect(LAST);
   setInterval(() => { $('clock').textContent = new Date().toLocaleString(); }, 1000);
   setInterval(refresh, 30000);
+  loadForecast().catch(console.error); setInterval(() => loadForecast().catch(console.error), 60000);
 })();
 </script>
 </body>

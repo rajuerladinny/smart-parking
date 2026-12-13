@@ -219,6 +219,11 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None) -> FastAP
     def stats():
         return run(svc.stats)
 
+    @app.get("/api/forecast", tags=["dashboard"])
+    def occupancy_forecast():
+        from .forecast import forecast
+        return run(forecast, conn, cfg)
+
     @app.get("/api/events", tags=["dashboard"])
     def events(after: int = 0, limit: int = Query(50, le=500)):
         return run(svc.events, after, limit)

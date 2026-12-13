@@ -37,12 +37,17 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--port", type=int, default=8000)
     s.add_argument("--demo", action="store_true", help="seed a simulated day and keep traffic flowing")
 
-    s = sub.add_parser("demo", help="seed the database with a simulated day of traffic")
-    s.add_argument("--vehicles", type=int, default=70)
+    s = sub.add_parser("demo", help="seed the database with simulated history + today")
+    s.add_argument("--vehicles", type=int, default=260)
+    s.add_argument("--history-days", type=int, default=21)
+    sub.add_parser("forecast", help="print the occupancy forecast")
 
     s = sub.add_parser("process", help="run YOLO + OCR on a video file, camera index or RTSP URL")
     s.add_argument("source")
-    s.add_argument("--gate", choices=["entry", "exit"], required=True)
+    s.add_argument("--gate", choices=["entry", "exit"],
+                   help="gate for the whole frame (not needed when lanes are configured)")
+    s.add_argument("--track", action="store_true",
+                   help="track several vehicles at once (automatic when lanes are configured)")
     s.add_argument("--start-time", help="ISO time the recording started (files only)")
 
     for name in ("entry", "exit"):
@@ -83,6 +88,9 @@ def main(argv: list[str] | None = None) -> int:
             from .demo import live_traffic, seed_day
             svc = app.state.service
             if not svc.conn.execute("SELECT COUNT(*) FROM tickets").fetchone()[0]:
+                from .demo import seed_history
+                print("Seeding 21 days of history for the forecast…")
+                seed_history(svc, cfg)
                 print("Seeding demo day:", seed_day(svc, cfg))
             stop = threading.Event()
             threading.Thread(target=live_traffic, args=(svc, cfg, app.state.lock, stop), daemon=True).start()
@@ -94,11 +102,28 @@ def main(argv: list[str] | None = None) -> int:
     svc = ParkingService(conn, cfg)
     try:
         if args.cmd == "demo":
-            print(json.dumps(__import__("smart_parking.demo", fromlist=["seed_day"]).seed_day(
-                svc, cfg, vehicles=args.vehicles), indent=2))
+            from .demo import seed_day, seed_history
+            if args.history_days:
+                print(f"history: {seed_history(svc, cfg, args.history_days, args.vehicles)} entries")
+            print(json.dumps(seed_day(svc, cfg, vehicles=args.vehicles), indent=2))
+        elif args.cmd == "forecast":
+            from .forecast import forecast
+            f = forecast(conn, cfg)
+            print(f"now {f['current']}/{f['capacity']} parked (method: {f['method']}, "
+                  f"{f['history_days']} days of history)")
+            for pt in f["points"]:
+                bar = "#" * int(pt["predicted"] / max(f["capacity"], 1) * 40)
+                print(f"  {pt['time'][11:16]}  {pt['predicted']:6.1f}  [{pt['low']:.0f}-{pt['high']:.0f}]  {bar}")
+            print(f"expected full at {f['full_at'][11:16]}" if f["full_at"] else "not expected to fill up")
         elif args.cmd == "process":
-            from .pipeline import process_video
-            outs = process_video(args.source, args.gate, svc, cfg, _time(args.start_time), on_outcome=_print)
+            if cfg.lanes or args.track:
+                from .pipeline import process_video_tracked
+                outs = process_video_tracked(args.source, svc, cfg, args.gate, _time(args.start_time), _print)
+            else:
+                if not args.gate:
+                    p.error("--gate is required when no lanes are configured")
+                from .pipeline import process_video
+                outs = process_video(args.source, args.gate, svc, cfg, _time(args.start_time), on_outcome=_print)
             print(f"{len(outs)} vehicle pass(es) processed")
         elif args.cmd == "entry":
             _print(svc.record_entry(manual_vote(args.plate), _time(args.time), None,

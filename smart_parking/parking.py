@@ -65,10 +65,10 @@ class ParkingService:
                 return token
 
     def _event(self, ts: datetime, kind: str, message: str, plate: Optional[str] = None,
-               ticket_id: Optional[int] = None, severity: str = "info") -> None:
+               ticket_id: Optional[int] = None, severity: str = "info", lane: Optional[str] = None) -> None:
         self.conn.execute(
-            "INSERT INTO events (ts, kind, plate, message, ticket_id, severity) VALUES (?,?,?,?,?,?)",
-            (iso(ts), kind, plate, message, ticket_id, severity))
+            "INSERT INTO events (ts, kind, plate, message, ticket_id, severity, lane) VALUES (?,?,?,?,?,?,?)",
+            (iso(ts), kind, plate, message, ticket_id, severity, lane))
 
     def _review(self, ts: datetime, gate: str, reason: str, vote: VoteResult,
                 image: Optional[str], ticket_id: Optional[int] = None) -> int:
@@ -228,7 +228,7 @@ class ParkingService:
     # ------------------------------------------------------------------ entry
     def record_entry(self, vote: VoteResult, ts: Optional[datetime] = None,
                      image: Optional[str] = None, vehicle_type: Optional[str] = None,
-                     plate_category: Optional[str] = None) -> Outcome:
+                     plate_category: Optional[str] = None, lane: Optional[str] = None) -> Outcome:
         ts = ts or now()
         with self.conn:
             self._expire_reservations(ts)
@@ -257,19 +257,21 @@ class ParkingService:
 
             cur = self.conn.execute(
                 """INSERT INTO tickets (token, plate, vehicle_type, plate_category, entry_time,
-                       entry_confidence, entry_image, access_type, reservation_id, currency)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                       entry_confidence, entry_image, access_type, reservation_id, currency, entry_lane)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (self._token("PK", "tickets", "token"), plate,
                  vehicle_type or self.cfg.pricing.default_vehicle_type, plate_category,
                  iso(ts), vote.confidence, image, access,
-                 reservation["id"] if reservation else None, self.cfg.pricing.currency))
+                 reservation["id"] if reservation else None, self.cfg.pricing.currency, lane))
             ticket = self.ticket_by_id(cur.lastrowid)
             if reservation:
                 self.conn.execute("UPDATE reservations SET status='checked_in' WHERE id=?",
                                   (reservation["id"],))
             label = {"vip": " (VIP)", "pass": " (pass holder)",
                      "reservation": f" (booking {reservation['code']})" if reservation else ""}.get(access, "")
-            self._event(ts, "entry", f"{plate} entered{label}, ticket {ticket['token']}", plate, ticket["id"])
+            where = f" via {lane}" if lane else ""
+            self._event(ts, "entry", f"{plate} entered{where}{label}, ticket {ticket['token']}", plate,
+                        ticket["id"], lane=lane)
 
             rid = None
             if vote.confidence < self.cfg.plates.min_confidence:
@@ -290,7 +292,8 @@ class ParkingService:
         return None, None
 
     def _close(self, ticket: dict, ts: datetime, match_type: str, plate_read: Optional[str],
-               confidence: Optional[float], image: Optional[str]) -> tuple[dict, FeeBreakdown]:
+               confidence: Optional[float], image: Optional[str],
+               lane: Optional[str] = None) -> tuple[dict, FeeBreakdown]:
         prepaid = 0.0
         if ticket["reservation_id"]:
             res = self._one("SELECT * FROM reservations WHERE id=?", (ticket["reservation_id"],))
@@ -303,29 +306,31 @@ class ParkingService:
         self.conn.execute(
             """UPDATE tickets SET exit_time=?, exit_plate_read=?, exit_confidence=?, exit_image=?,
                    match_type=?, duration_minutes=?, fee=?, fee_breakdown=?, status='exited',
-                   payment_status=?
+                   payment_status=?, exit_lane=?
                WHERE id=?""",
             (iso(ts), plate_read, confidence, image, match_type, round(fee.minutes, 2), fee.total,
-             json.dumps(fee.to_dict()), "free" if fee.total == 0 else "unpaid", ticket["id"]))
+             json.dumps(fee.to_dict()), "free" if fee.total == 0 else "unpaid", lane, ticket["id"]))
         return self.ticket_by_id(ticket["id"]), fee
 
     def _exit_outcome(self, closed: dict, fee: FeeBreakdown, match_type: str, ts: datetime,
-                      review_id: Optional[int] = None) -> Outcome:
+                      review_id: Optional[int] = None, lane: Optional[str] = None) -> Outcome:
         mins = closed["duration_minutes"]
         stay = f"{int(mins // 60)}h {int(mins % 60)}m"
+        where = f" via {lane}" if lane else ""
         if fee.total == 0:
-            self._event(ts, "exit", f"{closed['plate']} exited after {stay}, no charge",
-                        closed["plate"], closed["id"])
+            self._event(ts, "exit", f"{closed['plate']} exited{where} after {stay}, no charge",
+                        closed["plate"], closed["id"], lane=lane)
             return Outcome("exited", True, f"{closed['plate']} exited ({stay}), no charge",
                            ticket=closed, fee=fee.to_dict(), review_id=review_id)
-        self._event(ts, "exit", f"{closed['plate']} at exit after {stay}: "
-                                f"{fee.total:.2f} {closed['currency']} due", closed["plate"], closed["id"])
+        self._event(ts, "exit", f"{closed['plate']} at exit{where} after {stay}: "
+                                f"{fee.total:.2f} {closed['currency']} due", closed["plate"], closed["id"],
+                    lane=lane)
         return Outcome("awaiting_payment", False,
                        f"{closed['plate']}: {stay}, {fee.total:.2f} {closed['currency']} due ({match_type} match)",
                        ticket=closed, fee=fee.to_dict(), review_id=review_id)
 
     def record_exit(self, vote: VoteResult, ts: Optional[datetime] = None,
-                    image: Optional[str] = None) -> Outcome:
+                    image: Optional[str] = None, lane: Optional[str] = None) -> Outcome:
         ts = ts or now()
         with self.conn:
             if vote.plate is None:
@@ -336,11 +341,11 @@ class ParkingService:
                 rid = self._review(ts, "exit", "no_matching_entry", vote, image)
                 return Outcome("review", False, f"No open ticket for {vote.plate}; attendant notified",
                                review_id=rid)
-            closed, fee = self._close(ticket, ts, match_type, vote.plate, vote.confidence, image)
+            closed, fee = self._close(ticket, ts, match_type, vote.plate, vote.confidence, image, lane)
             rid = None
             if match_type == "fuzzy":
                 rid = self._review(ts, "exit", "fuzzy_match", vote, image, closed["id"])
-            return self._exit_outcome(closed, fee, match_type, ts, rid)
+            return self._exit_outcome(closed, fee, match_type, ts, rid, lane)
 
     def manual_exit(self, token: str, ts: Optional[datetime] = None) -> Outcome:
         ts = ts or now()
@@ -415,6 +420,16 @@ class ParkingService:
     def events(self, after_id: int = 0, limit: int = 100) -> list[dict]:
         return self._all("SELECT * FROM events WHERE id > ? ORDER BY id DESC LIMIT ?", (after_id, limit))[::-1]
 
+    def _lane_counts(self, d: str) -> list[dict]:
+        rows = self.conn.execute(
+            """SELECT entry_lane AS lane, 'entry' AS gate, COUNT(*) FROM tickets
+               WHERE entry_lane IS NOT NULL AND substr(entry_time,1,10)=? GROUP BY entry_lane
+               UNION ALL
+               SELECT exit_lane, 'exit', COUNT(*) FROM tickets
+               WHERE exit_lane IS NOT NULL AND substr(exit_time,1,10)=? GROUP BY exit_lane
+               ORDER BY 1""", (d, d)).fetchall()
+        return [{"lane": r[0], "gate": r[1], "vehicles": r[2]} for r in rows]
+
     def stats(self, day: Optional[datetime] = None) -> dict:
         day = day or now()
         d = day.strftime("%Y-%m-%d")
@@ -441,6 +456,7 @@ class ParkingService:
                 "avg_stay_minutes": round(q("SELECT COALESCE(AVG(duration_minutes),0) FROM tickets WHERE substr(exit_time,1,10)=?", d), 1),
                 "entries_by_hour": [hourly[h] for h in range(24)],
             },
+            "lanes_today": self._lane_counts(d),
             "unpaid_amount": round(q("SELECT COALESCE(SUM(fee),0) FROM tickets WHERE payment_status='unpaid' AND status='exited'"), 2),
             "pending_reviews": q("SELECT COUNT(*) FROM review_queue WHERE resolved=0"),
             "upcoming_bookings": q("SELECT COUNT(*) FROM reservations WHERE status='booked'"),

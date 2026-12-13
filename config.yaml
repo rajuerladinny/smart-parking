@@ -52,3 +52,20 @@ payment:
 
 reports:
   out_dir: reports
+
+# Multi-lane cameras: one camera can watch several lanes. Draw each lane as a
+# polygon in image pixels and mark it entry or exit. Leave empty to use
+# `process --gate` for the whole frame.
+lanes: []
+#  - {name: "Lane 1 (in)",  gate: entry, polygon: [[0, 300], [640, 300], [640, 1080], [0, 1080]]}
+#  - {name: "Lane 2 (out)", gate: exit,  polygon: [[640, 300], [1280, 300], [1280, 1080], [640, 1080]]}
+
+tracking:
+  tracker: bytetrack.yaml     # or botsort.yaml
+  lost_frames: 20             # processed frames a vehicle can vanish before its plate is decided
+  min_reads: 2                # ignore tracks with fewer reads (reflections, passing pedestrians)
+
+forecast:
+  horizon_hours: 12
+  history_days: 28
+  full_threshold: 0.95
