@@ -12,11 +12,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
-from .config import Config, load_config
+from .config import Config, load_config, secret
+from .gateway import RazorpayGateway, parse_webhook, verify_signature
 from .db import connect
 from .parking import Outcome, ParkingService, manual_vote
 from .payments import qr_svg, upi_uri
@@ -72,6 +73,27 @@ class PayIn(BaseModel):
     payment_ref: str = ""
 
 
+class AccountIn(BaseModel):
+    name: str
+    phone: str = ""
+    plates: list[str] = Field(default_factory=list)
+    credit_limit: float = 0.0
+    initial_balance: float = 0.0
+
+
+class TopupIn(BaseModel):
+    amount: float
+    online: bool = Field(False, description="create a payment link instead of recording cash/counter top-up")
+
+
+class PlateIn(BaseModel):
+    plate: str
+
+
+class RefundDoneIn(BaseModel):
+    provider_ref: str = ""
+
+
 def _outcome(o: Outcome) -> dict:
     d = {"status": o.status, "gate_open": o.gate_open, "message": o.message,
          "ticket": o.ticket, "review_id": o.review_id, "fee": o.fee}
@@ -80,15 +102,17 @@ def _outcome(o: Outcome) -> dict:
     return d
 
 
-def create_app(config: Config | str | Path = "config.yaml", conn=None) -> FastAPI:
+def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=None) -> FastAPI:
     cfg = config if isinstance(config, Config) else load_config(config)
     conn = conn or connect(cfg.database)
     svc = ParkingService(conn, cfg)
     lock = threading.Lock()
+    gw = gateway or (RazorpayGateway(cfg.payment) if cfg.payment.gateway == "razorpay" else None)
     app = FastAPI(title="Smart Parking API", version="0.2.0",
                   description="ANPR smart parking: gates, tickets, bookings, passes, payments, review.")
     app.state.service = svc
     app.state.lock = lock
+    app.state.conn = conn
 
     def run(fn, *args, **kwargs):
         with lock:
@@ -169,6 +193,108 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None) -> FastAP
             raise HTTPException(404, "nothing to pay")
         uri = run(upi_uri, cfg.payment, t["fee"], t["token"], f"Parking {t['plate']}")
         return Response(qr_svg(uri), media_type="image/svg+xml")
+
+    @app.post("/api/tickets/{token}/payment-link", tags=["payments"])
+    def payment_link(token: str):
+        """Create an online payment link (Razorpay) for an unpaid ticket."""
+        if gw is None:
+            raise HTTPException(400, "No online payment gateway configured (payment.gateway)")
+        t = run(svc.ticket, token)
+        if not t or t["payment_status"] != "unpaid" or not t["fee"]:
+            raise HTTPException(404, "nothing to pay")
+        try:  # network call: keep it outside the DB lock
+            return gw.create_payment_link(token, t["fee"], f"Parking {t['plate']} ({token})",
+                                          svc._contact_for_ticket(t))
+        except ValueError as e:
+            raise HTTPException(502, str(e))
+
+    @app.post("/api/payments/webhook/razorpay", tags=["payments"])
+    async def razorpay_webhook(request: Request):
+        """Razorpay calls this when a payment is captured. Signature-verified and idempotent."""
+        body = await request.body()
+        if not verify_signature(body, request.headers.get("X-Razorpay-Signature", ""),
+                                secret(cfg.payment.webhook_secret)):
+            raise HTTPException(401, "invalid signature")
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            raise HTTPException(400, "invalid JSON")
+        wp = parse_webhook(payload)
+        if wp is None:
+            return {"status": "ignored"}
+        result = await asyncio.to_thread(run, svc.record_payment, wp.reference, "razorpay", wp.provider_ref,
+                                         wp.amount, body.decode(errors="replace")[:4000])
+        return {"status": result["status"]}
+
+    @app.get("/api/payments", tags=["payments"])
+    def payments(limit: int = Query(100, le=1000)):
+        return run(svc.payments, limit)
+
+    @app.get("/api/refunds", tags=["payments"])
+    def refunds():
+        return run(svc.refunds)
+
+    @app.post("/api/refunds/{refund_id}/process", tags=["payments"])
+    def process_refund(refund_id: int, body: RefundDoneIn = RefundDoneIn()):
+        """Refund through the gateway when the booking was paid online, else record a manual refund."""
+        r = run(svc._one, "SELECT p.*, res.payment_ref AS booking_payment FROM payments p "
+                          "LEFT JOIN reservations res ON res.id = p.reservation_id WHERE p.id=?", (refund_id,))
+        if not r or r["kind"] != "refund" or r["status"] != "pending":
+            raise HTTPException(404, "no pending refund")
+        ref = body.provider_ref
+        if r["provider"] == "razorpay" and gw is not None and not ref:
+            try:
+                ref = gw.refund(r["booking_payment"], r["amount"])["id"]
+            except ValueError as e:
+                raise HTTPException(502, str(e))
+        return run(svc.complete_refund, refund_id, ref)
+
+    # ---------------------------------------------------------- wallet accounts
+    @app.get("/api/accounts", tags=["accounts"])
+    def accounts():
+        return run(svc.accounts)
+
+    @app.post("/api/accounts", tags=["accounts"])
+    def create_account(body: AccountIn):
+        a = run(svc.create_account, body.name, body.phone, body.plates, body.credit_limit)
+        if body.initial_balance > 0:
+            a = run(svc.topup, a["id"], body.initial_balance, "counter")
+        return a
+
+    @app.get("/api/accounts/{account_id}", tags=["accounts"])
+    def account(account_id: int):
+        return run(svc.account, account_id)
+
+    @app.post("/api/accounts/{account_id}/topup", tags=["accounts"])
+    def topup(account_id: int, body: TopupIn):
+        if body.online:
+            if gw is None:
+                raise HTTPException(400, "No online payment gateway configured")
+            a = run(svc.account, account_id)
+            try:
+                return gw.create_payment_link(f"TOPUP-{account_id}", body.amount, f"Wallet top-up for {a['name']}",
+                                              a["phone"] or None)
+            except ValueError as e:
+                raise HTTPException(502, str(e))
+        return run(svc.topup, account_id, body.amount, "counter")
+
+    @app.post("/api/accounts/{account_id}/vehicles", tags=["accounts"])
+    def link(account_id: int, body: PlateIn):
+        return run(svc.link_vehicle, account_id, body.plate)
+
+    @app.delete("/api/accounts/{account_id}/vehicles/{plate}", tags=["accounts"])
+    def unlink(account_id: int, plate: str):
+        return run(svc.unlink_vehicle, account_id, plate)
+
+    # ---------------------------------------------------------- notifications
+    @app.get("/api/notifications", tags=["notifications"])
+    def notifications(limit: int = Query(50, le=500)):
+        return run(svc._all, "SELECT * FROM notifications ORDER BY id DESC LIMIT ?", (limit,))
+
+    @app.get("/api/config/payment", tags=["payments"])
+    def payment_config():
+        return {"gateway": cfg.payment.gateway if gw is not None else "none",
+                "upi": bool(cfg.payment.upi_vpa)}
 
     @app.post("/api/tickets/{token}/pay", tags=["payments"])
     def pay(token: str, body: PayIn = PayIn()):

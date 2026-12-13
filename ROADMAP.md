@@ -29,12 +29,15 @@ with tests and a working demo.
 - **Dashboard:** a forecast chart with the range shaded, and a per-lane activity view.
 - **Done when:** tests cover track separation, lane assignment and forecast accuracy on simulated history, and the demo shows the forecast.
 
-## Milestone 4: payments and notifications
-- Webhook from a payment gateway (Razorpay or PhonePe PG) marks tickets paid automatically, with signature verification
-- Optional FASTag-style post-paid accounts for regular visitors
-- SMS or WhatsApp receipts and booking reminders through a pluggable notifier
-- Refunds for cancelled bookings
-- **Done when:** a sandbox payment marks a ticket paid and opens the gate without anyone touching the dashboard.
+## ✅ Milestone 4: payments and notifications (done, PR 3)
+- Razorpay payment links, and a signed, idempotent webhook that marks tickets paid and opens the gate
+- Partial and extra payments are flagged for follow-up
+- FASTag-style wallet accounts: auto-debit at exit, online or counter top-ups, credit limit for post-paid fleets
+- Refunds for cancelled bookings, through the gateway when the booking was paid online
+- Notification outbox with retry and backoff: SMS and WhatsApp (Twilio), webhook, log
+- Messages: booking confirmation and reminder, exit receipt or payment link, wallet debit and low balance, operator alerts
+- Dashboard panels for accounts, payments, refunds and messages
+- **Still to do:** a real Razorpay sandbox run. The webhook path is covered by tests with signed sample payloads.
 
 ## Milestone 5: security and multi-site
 - Operator login with roles: admin, attendant, viewer. Every review decision and manual exit goes into an audit log.

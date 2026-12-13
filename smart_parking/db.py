@@ -75,6 +75,64 @@ CREATE TABLE IF NOT EXISTS review_queue (
     resolved_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS payments (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind           TEXT NOT NULL,           -- payment | refund | topup
+    ticket_id      INTEGER REFERENCES tickets(id),
+    reservation_id INTEGER REFERENCES reservations(id),
+    account_id     INTEGER REFERENCES accounts(id),
+    provider       TEXT NOT NULL,           -- razorpay | upi | wallet | counter | manual
+    provider_ref   TEXT,
+    amount         REAL NOT NULL,
+    status         TEXT NOT NULL,           -- captured | partial | pending | processed | failed
+    created_at     TEXT NOT NULL,
+    raw            TEXT,
+    UNIQUE(provider, provider_ref)
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL,
+    phone         TEXT,
+    balance       REAL NOT NULL DEFAULT 0,
+    credit_limit  REAL NOT NULL DEFAULT 0,   -- how far below zero auto-pay may go (post-paid)
+    auto_pay      INTEGER NOT NULL DEFAULT 1,
+    active        INTEGER NOT NULL DEFAULT 1,
+    created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_vehicles (
+    plate       TEXT PRIMARY KEY,
+    account_id  INTEGER NOT NULL REFERENCES accounts(id)
+);
+
+CREATE TABLE IF NOT EXISTS wallet_transactions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id    INTEGER NOT NULL REFERENCES accounts(id),
+    ts            TEXT NOT NULL,
+    amount        REAL NOT NULL,             -- + top-up / refund, - parking debit
+    kind          TEXT NOT NULL,             -- topup | debit | refund
+    ticket_id     INTEGER,
+    ref           TEXT,
+    balance_after REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notifications (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at  TEXT NOT NULL,
+    send_after  TEXT NOT NULL,
+    channel     TEXT NOT NULL,              -- log | webhook | sms | whatsapp
+    recipient   TEXT,
+    template    TEXT NOT NULL,
+    message     TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'queued',  -- queued | sent | failed | cancelled
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    last_error  TEXT,
+    sent_at     TEXT,
+    ref         TEXT                        -- e.g. booking code, to cancel reminders
+);
+CREATE INDEX IF NOT EXISTS notifications_queue ON notifications(status, send_after);
+
 CREATE TABLE IF NOT EXISTS events (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     ts        TEXT NOT NULL,
@@ -91,6 +149,7 @@ CREATE TABLE IF NOT EXISTS events (
 MIGRATIONS = {
     "tickets": {"entry_lane": "TEXT", "exit_lane": "TEXT"},
     "events": {"lane": "TEXT"},
+    "reservations": {"payment_ref": "TEXT", "refund_status": "TEXT"},
 }
 
 

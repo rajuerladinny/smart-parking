@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -33,4 +33,4 @@ MON = datetime(2026, 12, 14)
 
 
 def at(h, m=0, day=0):
-    return MON.replace(hour=h, minute=m).replace(day=14 + day)
+    return MON.replace(hour=h, minute=m) + timedelta(days=day)

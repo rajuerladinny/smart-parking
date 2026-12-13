@@ -157,6 +157,14 @@ def _extras(svc, rng, start, end, span, actions):
     svc.add_to_list(vip, "vip", note="Hospital staff", ts=start)
     bad = random_plate(rng)
     svc.add_to_list(bad, "blacklist", note="Unpaid dues x3", ts=start)
+    # wallet accounts (fictional numbers): a fleet that pays automatically, one low on balance
+    fleet = [random_plate(rng), random_plate(rng)]
+    a = svc.create_account("Swift Logistics (fleet)", "+910000000001", fleet, credit_limit=500, ts=start)
+    svc.topup(a["id"], 1500, "counter", ts=start)
+    commuter = random_plate(rng)
+    b = svc.create_account("Priya (commuter)", "+910000000002", [commuter], ts=start)
+    svc.topup(b["id"], 150, "counter", ts=start)
+    pass_plates = pass_plates + fleet + [commuter]
 
     def at(frac: float) -> datetime:
         return start + timedelta(seconds=span * frac)
