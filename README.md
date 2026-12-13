@@ -21,6 +21,8 @@ review queue instead of holding up the lane.
 | **Passes, VIP and blacklist** | Monthly passes and VIPs exit free and still get in when the car park is full. Blacklisted plates are refused and raise an alert. |
 | **UPI payment** | The exit ticket shows a UPI QR code that works with GPay, PhonePe, Paytm and BHIM. The barrier opens once the ticket is paid. |
 | **Review queue** | Low-confidence reads, unreadable plates, fuzzy exit matches and exits with no matching entry all land here. Entry and exit photos show side by side. One click confirms, fixes the plate, or matches the car to a ticket. |
+| **Multi-lane tracking** | ByteTrack keeps an ID on every plate, so one camera can read several cars at once. Lanes are drawn as polygons and marked entry or exit, so a single camera can cover an in lane and an out lane. |
+| **Occupancy forecast** | Predicts the next 12 hours from weekday/hour patterns plus today's trend, with an 80 % range. Warns *"expected full around 14:00"* ahead of time. On simulated history the average error is about 5 cars. |
 | **Capacity control** | Visitors are refused when the car park is full. Booked slots are kept free for their owners. |
 | **Live dashboard** | Shows occupancy, revenue, flow by hour, an activity feed pushed over WebSocket, parked vehicles, reviews, bookings and lists. |
 | **REST API** | Covers every action, with OpenAPI docs at `/docs`. |
@@ -47,6 +49,15 @@ pip install -r requirements-vision.txt
 # put a licence-plate YOLO model at models/plate_yolo.pt (see config.yaml)
 python -m smart_parking process entry_cam.mp4 --gate entry
 python -m smart_parking process rtsp://10.0.0.5/stream --gate exit   # live camera
+python -m smart_parking process gate_cam.mp4                         # multi-lane, uses `lanes:` from config.yaml
+```
+
+Draw your lanes in `config.yaml` as polygons in image pixels:
+
+```yaml
+lanes:
+  - {name: "Lane 1 (in)",  gate: entry, polygon: [[0, 300], [640, 300], [640, 1080], [0, 1080]]}
+  - {name: "Lane 2 (out)", gate: exit,  polygon: [[640, 300], [1280, 300], [1280, 1080], [640, 1080]]}
 ```
 
 Camera workers and the dashboard share one SQLite database in WAL mode. Run one worker per gate next to `serve`.
@@ -60,6 +71,7 @@ entry / exit PLATE        attendant or testing entry/exit
 book PLATE START END      pre-book a slot
 list pass|vip|blacklist   manage plate lists
 pay TOKEN                 mark paid
+forecast                  occupancy forecast for the next 12 hours
 status | reviews | export
 ```
 
@@ -76,6 +88,8 @@ smart_parking/
   plate_color.py   plate colour → EV / commercial / rental …
   vision.py        YOLO plate detector, vehicle classifier, PaddleOCR reader
   pipeline.py      frames → vehicle passes → gate events
+  tracking.py      multi-vehicle, multi-lane tracking
+  forecast.py      occupancy forecast + backtesting
   pricing.py       fee engine with itemised breakdown
   parking.py       gate decisions, tickets, bookings, lists, review, stats
   payments.py      UPI deep links + QR codes
@@ -93,7 +107,4 @@ pip install -r requirements-dev.txt && pytest
 
 ## Roadmap
 
-- Multi-lane tracking (ByteTrack) so one camera can watch several lanes
-- Occupancy forecasting from historical flow, shown on the dashboard
-- Payment gateway webhook (Razorpay / PhonePe) to replace manual "mark paid"
-- ONNX / TensorRT export for edge devices (Jetson, Raspberry Pi + accelerator)
+See [ROADMAP.md](ROADMAP.md). Coming next: payment gateway webhooks and notifications, then operator roles with an audit log, then edge deployment.

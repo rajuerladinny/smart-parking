@@ -70,6 +70,25 @@ class VehicleClassifier:
         return best
 
 
+class PlateTracker(PlateDetector):
+    """Plate detector + ByteTrack/BoT-SORT: every plate keeps an ID while in view."""
+
+    def __init__(self, weights: str, conf_threshold: float = 0.4, tracker: str = "bytetrack.yaml"):
+        super().__init__(weights, conf_threshold)
+        self.tracker = tracker
+
+    def track(self, frame) -> list[tuple[int, Detection]]:
+        result = self.model.track(frame, conf=self.conf, persist=True, tracker=self.tracker, verbose=False)[0]
+        if result.boxes is None or result.boxes.id is None:
+            return []
+        out = []
+        for box, conf, tid in zip(result.boxes.xyxy.tolist(), result.boxes.conf.tolist(),
+                                  result.boxes.id.int().tolist()):
+            x1, y1, x2, y2 = (int(v) for v in box)
+            out.append((tid, Detection(x1, y1, x2, y2, float(conf))))
+        return out
+
+
 def crop(frame, det: Detection, pad: float = 0.05):
     h, w = frame.shape[:2]
     px, py = int((det.x2 - det.x1) * pad), int((det.y2 - det.y1) * pad)

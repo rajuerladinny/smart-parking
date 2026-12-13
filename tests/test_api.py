@@ -57,3 +57,10 @@ def test_websocket_pushes_events(cfg):
     with c.websocket_connect("/ws/events") as ws:
         msg = ws.receive_json()
         assert msg["events"][0]["kind"] == "entry"
+
+
+def test_forecast_endpoint(cfg):
+    c = client(cfg)
+    c.post("/api/gate/entry", json={"plate": "MH12AB1234"})
+    f = c.get("/api/forecast").json()
+    assert f["current"] == 1 and len(f["points"]) == cfg.forecast.horizon_hours

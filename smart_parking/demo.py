@@ -88,17 +88,68 @@ def vote(cfg: Config, reads):
     return v.result()
 
 
-def seed_day(svc: ParkingService, cfg: Config, day: Optional[datetime] = None,
-             vehicles: int = 70, seed: int = 7) -> dict:
-    """Fill the database with one day of traffic up to the current time."""
-    rng = random.Random(seed)
-    end = now() if day is None else day.replace(hour=23, minute=59)
-    start = end.replace(hour=6, minute=30, second=0)
-    if end <= start + timedelta(hours=1):  # early morning: use yesterday
-        start -= timedelta(days=1)
-    span = (end - start).total_seconds()
+ENTRY_LANES = ["Lane 1 (in)", "Lane 2 (in)"]
+EXIT_LANES = ["Lane 3 (out)"]
 
-    # standing lists
+
+def seed_history(svc: ParkingService, cfg: Config, days: int = 21, vehicles: int = 260) -> int:
+    """Simulate previous days (no photos or incidents) so the forecast has history."""
+    today = now()
+    total = 0
+    for back in range(days, 0, -1):
+        day = today - timedelta(days=back)
+        total += seed_day(svc, cfg, day=day, vehicles=vehicles, seed=1000 + back,
+                          extras=False, images=False)["entries"]
+    with svc.conn:  # past reviews would have been handled by staff at the time
+        svc.conn.execute("UPDATE review_queue SET resolved=1, resolution='confirm (history)', "
+                         "resolved_at=created_at WHERE resolved=0 AND created_at < ?",
+                         (today.replace(hour=0, minute=0, second=0).isoformat(),))
+    return total
+
+
+def seed_day(svc: ParkingService, cfg: Config, day: Optional[datetime] = None,
+             vehicles: int = 260, seed: int = 7, extras: bool = True, images: bool = True) -> dict:
+    """Fill the database with one day of traffic (today: up to the current time)."""
+    rng = random.Random(seed)
+    end = now() if day is None else day.replace(hour=23, minute=59, second=0, microsecond=0)
+    start = end.replace(hour=6, minute=30, second=0)
+    if day is None and end <= start + timedelta(hours=1):  # early morning: use yesterday
+        start -= timedelta(days=1)
+    full_day_end = start.replace(hour=23, minute=0)
+    span = (full_day_end - start).total_seconds()
+    if (day or end).weekday() >= 5:      # quieter weekends
+        vehicles = int(vehicles * 0.7)
+
+    actions: list[tuple[datetime, str, dict]] = []
+    pass_plates: list[str] = []
+    vip = None
+    if extras:
+        pass_plates, vip, booked = _extras(svc, rng, start, end, span, actions)
+    else:
+        booked = []
+
+    for i in range(vehicles):
+        regulars = pass_plates + ([vip] if vip else [])
+        plate = regulars[i // 15] if i % 15 == 0 and i // 15 < len(regulars) else random_plate(rng)
+        t_in = start + timedelta(seconds=span * rng.betavariate(2, 2.2))
+        stay = timedelta(minutes=rng.choice([8, 25, 45, 70, 95, 130, 180, 240, 330]) + rng.randint(0, 20))
+        is_ev = rng.random() < 0.15
+        actions.append((t_in, "entry", dict(plate=plate, vtype=rng.choice(TYPES), lane=rng.choice(ENTRY_LANES),
+                                             cat="ev" if is_ev else "private", quality=rng.uniform(0.75, 0.97))))
+        actions.append((t_in + stay, "exit", dict(plate=plate, quality=rng.uniform(0.75, 0.97),
+                                                  lane=EXIT_LANES[0], pay=not extras or rng.random() < 0.85)))
+    for p, bstart in booked:
+        actions.append((bstart + timedelta(minutes=10), "entry",
+                        dict(plate=p, vtype="car", cat="private", quality=0.9, lane=ENTRY_LANES[0])))
+        actions.append((bstart + timedelta(hours=4), "exit",
+                        dict(plate=p, quality=0.9, pay=True, lane=EXIT_LANES[0])))
+    # past days run until the next morning so late cars leave; today stops at "now"
+    cutoff = end if day is None else start + timedelta(hours=23, minutes=30)
+    return _run_actions(svc, cfg, rng, actions, cutoff, images)
+
+
+def _extras(svc, rng, start, end, span, actions):
+    """Passes, VIP, blacklist, bookings and a few incidents for the review queue."""
     pass_plates = [random_plate(rng) for _ in range(3)]
     for p in pass_plates:
         svc.add_to_list(p, "pass", valid_to=end + timedelta(days=20), note="Monthly pass", ts=start)
@@ -106,8 +157,6 @@ def seed_day(svc: ParkingService, cfg: Config, day: Optional[datetime] = None,
     svc.add_to_list(vip, "vip", note="Hospital staff", ts=start)
     bad = random_plate(rng)
     svc.add_to_list(bad, "blacklist", note="Unpaid dues x3", ts=start)
-
-    actions: list[tuple[datetime, str, dict]] = []
 
     def at(frac: float) -> datetime:
         return start + timedelta(seconds=span * frac)
@@ -123,40 +172,39 @@ def seed_day(svc: ParkingService, cfg: Config, day: Optional[datetime] = None,
     fut = end + timedelta(hours=2)
     svc.create_reservation(random_plate(rng), fut, fut + timedelta(hours=4), "car", ts=start)
 
-    for i in range(vehicles):
-        regulars = pass_plates + [vip]
-        plate = regulars[i // 15] if i % 15 == 0 and i // 15 < len(regulars) else random_plate(rng)
-        t_in = at(rng.betavariate(2, 2.2))
-        stay = timedelta(minutes=rng.choice([8, 25, 45, 70, 95, 130, 180, 240, 330]) + rng.randint(0, 20))
-        is_ev = rng.random() < 0.15
-        actions.append((t_in, "entry", dict(plate=plate, vtype=rng.choice(TYPES),
-                                             cat="ev" if is_ev else "private", quality=rng.uniform(0.75, 0.97))))
-        if t_in + stay < end:
-            actions.append((t_in + stay, "exit", dict(plate=plate, quality=rng.uniform(0.75, 0.97),
-                                                      pay=rng.random() < 0.85)))
-    for p, bstart in booked:
-        actions.append((bstart + timedelta(minutes=10), "entry", dict(plate=p, vtype="car", cat="private", quality=0.9)))
-        actions.append((bstart + timedelta(hours=4), "exit", dict(plate=p, quality=0.9, pay=True)))
     actions.append((at(0.55), "entry", dict(plate=bad, vtype="car", cat="private", quality=0.95)))
     actions.append((at(0.62), "entry_unreadable", {}))
     actions.append((at(0.7), "exit_unknown", dict(plate=random_plate(rng))))
 
+    return pass_plates, vip, booked
+
+
+def _run_actions(svc, cfg, rng, actions, end, images) -> dict:
     actions = [a for a in actions if a[0] <= end]
     actions.sort(key=lambda a: a[0])
     counts = {"entries": 0, "exits": 0, "reviews": 0}
+    admitted: set[str] = set()
     frames = Path(cfg.frames_dir)
     cats: dict[str, str] = {}
     for n, (ts, kind, a) in enumerate(actions):
         img = None
         if "plate" in a:
             cats.setdefault(a["plate"], a.get("cat", "private"))
-            img = render_frame(a["plate"], cats[a["plate"]], frames / f"demo_{kind}_{n:04d}.jpg", rng)
+            if images:
+                img = render_frame(a["plate"], cats[a["plate"]],
+                                   frames / f"demo_{ts:%Y%m%d}_{kind}_{n:04d}.jpg", rng)
         if kind == "entry":
             o = svc.record_entry(vote(cfg, noisy_reads(a["plate"], rng, quality=a["quality"])), ts,
-                                 img, a["vtype"], a["cat"])
-            counts["entries"] += o.status == "ticket_issued"
+                                 img, a["vtype"], a["cat"], a.get("lane"))
+            if o.status == "ticket_issued":
+                counts["entries"] += 1
+                admitted.add(a["plate"])
         elif kind == "exit":
-            o = svc.record_exit(vote(cfg, noisy_reads(a["plate"], rng, quality=a["quality"])), ts, img)
+            if a["plate"] not in admitted:   # turned away at entry (full / blacklisted)
+                continue
+            admitted.discard(a["plate"])
+            o = svc.record_exit(vote(cfg, noisy_reads(a["plate"], rng, quality=a["quality"])), ts, img,
+                                a.get("lane"))
             counts["exits"] += o.status in ("exited", "awaiting_payment")
             if o.status == "awaiting_payment" and a["pay"]:
                 svc.mark_paid(o.ticket["token"], "UPI-DEMO", ts + timedelta(minutes=1))
@@ -180,13 +228,14 @@ def live_traffic(svc: ParkingService, cfg: Config, lock: threading.Lock,
                     t = rng.choice(parked)
                     img = render_frame(t["plate"], t["plate_category"] or "private",
                                        Path(cfg.frames_dir) / f"live_exit_{time.time_ns()}.jpg", rng)
-                    o = svc.record_exit(vote(cfg, noisy_reads(t["plate"], rng, quality=0.85)), None, img)
+                    o = svc.record_exit(vote(cfg, noisy_reads(t["plate"], rng, quality=0.85)), None, img,
+                                        EXIT_LANES[0])
                     if o.status == "awaiting_payment" and rng.random() < 0.8:
                         svc.mark_paid(o.ticket["token"], "UPI-LIVE")
                 else:
                     plate, cat = random_plate(rng), "ev" if rng.random() < 0.15 else "private"
                     img = render_frame(plate, cat, Path(cfg.frames_dir) / f"live_entry_{time.time_ns()}.jpg", rng)
                     svc.record_entry(vote(cfg, noisy_reads(plate, rng, quality=rng.uniform(0.75, 0.97))),
-                                     None, img, rng.choice(TYPES), cat)
+                                     None, img, rng.choice(TYPES), cat, rng.choice(ENTRY_LANES))
             except ValueError:
                 pass

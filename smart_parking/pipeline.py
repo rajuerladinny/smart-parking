@@ -145,3 +145,72 @@ def process_video(video: str, gate: str, service: ParkingService, cfg: Config,
     finally:
         cap.release()
     return gate_pass.outcomes
+
+
+def process_video_tracked(video: str, service: ParkingService, cfg: Config, gate: Optional[str] = None,
+                          start_time: Optional[datetime] = None,
+                          on_outcome: Optional[Callable[[Outcome], None]] = None) -> list[Outcome]:
+    """Multi-vehicle / multi-lane version of `process_video` using object tracking.
+
+    Lanes come from `config.yaml`; without lanes the whole frame is `gate`.
+    """
+    import cv2
+    import numpy as np
+
+    from .plate_color import classify_plate_color
+    from .tracking import MultiLaneTracker, TrackObservation
+    from .vision import PlateReader, PlateTracker, VehicleClassifier, crop, preprocess
+
+    detector = PlateTracker(cfg.detector.weights, cfg.detector.conf_threshold, cfg.tracking.tracker)
+    classifier = VehicleClassifier(cfg.detector.vehicle_weights) if cfg.detector.vehicle_weights else None
+    reader = PlateReader()
+    tracker = MultiLaneTracker(cfg, service, default_gate=gate, on_outcome=on_outcome)
+    frames_dir = Path(cfg.frames_dir)
+    frames_dir.mkdir(parents=True, exist_ok=True)
+
+    source = int(video) if str(video).isdigit() else video
+    cap = cv2.VideoCapture(source)
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Cannot open video source '{video}'")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    live = isinstance(source, int) or str(video).startswith(("rtsp://", "http://", "https://"))
+    start_time = start_time or datetime.now().replace(microsecond=0)
+    stride = max(cfg.detector.frame_stride, 1)
+    index = processed = 0
+    best: dict[int, float] = {}
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            index += 1
+            if index % stride:
+                continue
+            processed += 1
+            ts = datetime.now().replace(microsecond=0) if live else start_time + timedelta(seconds=index / fps)
+            observations = []
+            for tid, det in detector.track(frame):
+                raw_crop = crop(frame, det)
+                text, conf = reader.read(preprocess(raw_crop))
+                ob = TrackObservation(tid, (det.x1, det.y1, det.x2, det.y2), text, conf)
+                if text:
+                    ob.plate_category = classify_plate_color(raw_crop).category
+                    if classifier:
+                        ob.vehicle_type = classifier.classify(frame, det)
+                    if conf > best.get(tid, -1.0):
+                        best[tid] = conf
+                        ob.image = str(frames_dir / f"track{tid}_{ts:%Y%m%d_%H%M%S}_{index}.jpg")
+                        annotated = frame.copy()
+                        cv2.rectangle(annotated, (det.x1, det.y1), (det.x2, det.y2), (0, 255, 0), 2)
+                        cv2.putText(annotated, f"#{tid} {text}", (det.x1, max(det.y1 - 8, 12)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+                        for lane in cfg.lanes:
+                            pts = np.array(lane.polygon, dtype=np.int32)
+                            cv2.polylines(annotated, [pts], True, (255, 200, 0), 2)
+                        cv2.imwrite(ob.image, annotated)
+                observations.append(ob)
+            tracker.observe(processed, ts, observations)
+        tracker.finish()
+    finally:
+        cap.release()
+    return tracker.outcomes

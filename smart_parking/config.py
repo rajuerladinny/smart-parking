@@ -113,6 +113,47 @@ class PaymentConfig:
 
 
 @dataclass
+class LaneConfig:
+    """A lane drawn on the camera image. `polygon` is a list of [x, y] pixel points."""
+    name: str
+    gate: str                       # entry | exit
+    polygon: list = field(default_factory=list)
+
+    def __post_init__(self):
+        if self.gate not in ("entry", "exit"):
+            raise ValueError(f"lane '{self.name}': gate must be entry or exit")
+        if len(self.polygon) < 3:
+            raise ValueError(f"lane '{self.name}': polygon needs at least 3 points")
+
+    def contains(self, x: float, y: float) -> bool:
+        """Ray-casting point-in-polygon test."""
+        inside = False
+        pts = self.polygon
+        j = len(pts) - 1
+        for i in range(len(pts)):
+            xi, yi = pts[i]
+            xj, yj = pts[j]
+            if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-9) + xi:
+                inside = not inside
+            j = i
+        return inside
+
+
+@dataclass
+class TrackingConfig:
+    tracker: str = "bytetrack.yaml"   # Ultralytics tracker config (bytetrack.yaml or botsort.yaml)
+    lost_frames: int = 20             # processed frames a track may be missing before it is decided
+    min_reads: int = 2                # tracks with fewer OCR reads are treated as noise
+
+
+@dataclass
+class ForecastConfig:
+    horizon_hours: int = 12
+    history_days: int = 28
+    full_threshold: float = 0.95      # "full" means this share of capacity
+
+
+@dataclass
 class ReportConfig:
     out_dir: str = "reports"
 
@@ -130,6 +171,15 @@ class Config:
     matching: MatchingConfig = field(default_factory=MatchingConfig)
     payment: PaymentConfig = field(default_factory=PaymentConfig)
     reports: ReportConfig = field(default_factory=ReportConfig)
+    tracking: TrackingConfig = field(default_factory=TrackingConfig)
+    forecast: ForecastConfig = field(default_factory=ForecastConfig)
+    lanes: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self.lanes = [l if isinstance(l, LaneConfig) else LaneConfig(**l) for l in self.lanes or []]
+        names = [l.name for l in self.lanes]
+        if len(names) != len(set(names)):
+            raise ValueError("lane names must be unique")
 
 
 
@@ -143,7 +193,7 @@ def load_config(path: str | Path = "config.yaml") -> Config:
         if f.name not in raw:
             continue
         value = raw[f.name]
-        if isinstance(value, dict):
+        if isinstance(value, dict) and f.name != "lanes":
             cls = f.default_factory
             unknown = set(value) - {x.name for x in fields(cls)}
             if unknown:
