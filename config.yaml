@@ -49,6 +49,23 @@ matching:
 payment:
   upi_vpa: parking@upi        # your UPI ID; used to build the payment QR
   payee_name: City Centre Parking
+  gateway: none               # none | razorpay (online payment links + automatic confirmation)
+  razorpay_key_id: env:RAZORPAY_KEY_ID          # `env:NAME` reads the value from the environment
+  razorpay_key_secret: env:RAZORPAY_KEY_SECRET
+  webhook_secret: env:PAYMENT_WEBHOOK_SECRET    # set the same secret in the Razorpay webhook settings
+  public_url: http://localhost:8000             # where drivers land after paying
+  low_balance_alert: 100      # warn wallet owners when their balance drops below this
+
+notifications:
+  channels: [log]             # any of: log, webhook, sms, whatsapp
+  webhook_url: ""             # POSTs every notification as JSON (Slack/Teams bridge, your CRM…)
+  twilio_account_sid: env:TWILIO_ACCOUNT_SID
+  twilio_auth_token: env:TWILIO_AUTH_TOKEN
+  sms_from: env:TWILIO_SMS_FROM
+  whatsapp_from: env:TWILIO_WHATSAPP_FROM       # e.g. +14155238886 (Twilio sandbox)
+  operator_phone: ""          # gets alerts: blacklisted vehicle, car park full
+  reminder_minutes_before: 30 # booking reminder
+  max_attempts: 5
 
 reports:
   out_dir: reports

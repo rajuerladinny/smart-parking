@@ -70,6 +70,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("plate")
     s.add_argument("--until")
     s.add_argument("--note", default="")
+    s = sub.add_parser("account", help="create a wallet account (auto-pay at exit)")
+    s.add_argument("name")
+    s.add_argument("--phone", default="")
+    s.add_argument("--plate", action="append", default=[])
+    s.add_argument("--topup", type=float, default=0)
+    s.add_argument("--credit-limit", type=float, default=0)
+    sub.add_parser("notifications", help="show recent notifications")
+    sub.add_parser("notify-worker", help="send queued notifications (runs until stopped)")
     sub.add_parser("status", help="occupancy and parked vehicles")
     sub.add_parser("reviews", help="show the review queue")
     s = sub.add_parser("export", help="write CSV reports")
@@ -94,6 +102,11 @@ def main(argv: list[str] | None = None) -> int:
                 print("Seeding demo day:", seed_day(svc, cfg))
             stop = threading.Event()
             threading.Thread(target=live_traffic, args=(svc, cfg, app.state.lock, stop), daemon=True).start()
+        import threading as _t
+        from .notifications import Dispatcher
+        stop_n = _t.Event()
+        dispatcher = Dispatcher(app.state.conn, cfg.notifications, app.state.lock)
+        _t.Thread(target=dispatcher.run_forever, args=(stop_n,), daemon=True).start()
         print(f"Dashboard: http://{args.host}:{args.port}   API docs: http://{args.host}:{args.port}/docs")
         uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
         return 0
@@ -139,6 +152,20 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "list":
             r = svc.add_to_list(args.plate, args.list_type, valid_to=_time(args.until), note=args.note)
             print(f"{r['plate']} added to {r['list_type']}")
+        elif args.cmd == "account":
+            a = svc.create_account(args.name, args.phone, args.plate, args.credit_limit)
+            if args.topup:
+                a = svc.topup(a["id"], args.topup)
+            print(f"Account #{a['id']} {a['name']}: balance {a['balance']:.2f}, plates {', '.join(a['plates']) or '-'}")
+        elif args.cmd == "notifications":
+            for n in svc._all("SELECT * FROM notifications ORDER BY id DESC LIMIT 30"):
+                print(f"  #{n['id']} {n['created_at']} {n['channel']:<8} {n['status']:<9} "
+                      f"{n['recipient'] or '-':<14} {n['message'][:80]}")
+        elif args.cmd == "notify-worker":
+            import threading as _t
+            from .notifications import Dispatcher
+            print("Sending notifications; Ctrl+C to stop")
+            Dispatcher(conn, cfg.notifications).run_forever(_t.Event())
         elif args.cmd == "status":
             o = svc.occupancy()
             print(f"{o['parked']}/{o['capacity']} parked, {o['available']} available, "

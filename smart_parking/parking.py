@@ -11,11 +11,16 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from .config import Config
+from . import notifications as notify
 from .plates import edit_distance, get_validator, normalize
 from .pricing import FeeBreakdown, calculate_fee
 from .voting import VoteResult
 
 LIST_TYPES = ("pass", "vip", "blacklist")
+
+
+def _duration(minutes: float) -> str:
+    return f"{int(minutes // 60)}h {int(minutes % 60)}m"
 
 
 @dataclass
@@ -49,6 +54,34 @@ class ParkingService:
         self.conn = conn
         self.cfg = config
         self.validator = get_validator(config.plates.format)
+
+    # ------------------------------------------------------- notifications
+    def money(self, amount: float) -> str:
+        cur = self.cfg.pricing.currency
+        return f"₹{amount:,.2f}" if cur == "INR" else f"{amount:,.2f} {cur}"
+
+    def _notify(self, template: str, recipient: Optional[str], ts: datetime,
+                send_after: Optional[datetime] = None, ref: Optional[str] = None, **ctx) -> None:
+        ctx.setdefault("facility", self.cfg.facility.name)
+        ctx.setdefault("time", ts.strftime("%H:%M"))
+        notify.enqueue(self.conn, self.cfg.notifications, template, recipient, ts, send_after, ref, **ctx)
+
+    def _account_for_plate(self, plate: str) -> Optional[dict]:
+        return self._one("""SELECT a.* FROM accounts a JOIN account_vehicles v ON v.account_id = a.id
+                            WHERE v.plate=? AND a.active=1""", (plate,))
+
+    def _contact_for_ticket(self, ticket: dict) -> Optional[str]:
+        acct = self._account_for_plate(ticket["plate"])
+        if acct and acct["phone"]:
+            return acct["phone"]
+        if ticket.get("reservation_id"):
+            r = self._one("SELECT contact FROM reservations WHERE id=?", (ticket["reservation_id"],))
+            if r and r["contact"]:
+                return r["contact"]
+        return None
+
+    def pay_url(self, token: str) -> str:
+        return f"{self.cfg.payment.public_url.rstrip('/')}/t/{token}"
 
     # ------------------------------------------------------------------ utils
     def _one(self, sql: str, args=()) -> Optional[dict]:
@@ -186,6 +219,13 @@ class ParkingService:
                 (code, plate, vehicle_type, iso(start), iso(end), fee.total, iso(ts), contact))
             self._event(ts, "reservation", f"Booking {code} for {plate} "
                         f"{start:%d %b %H:%M}-{end:%H:%M}, prepaid {fee.total:.2f}", plate)
+            if contact:
+                self._notify("booking_confirmed", contact, ts, ref=code, code=code, plate=plate,
+                             start=f"{start:%d %b %H:%M}", end=f"{end:%H:%M}", amount=self.money(fee.total))
+                remind_at = start - timedelta(minutes=self.cfg.notifications.reminder_minutes_before)
+                if remind_at > ts:
+                    self._notify("booking_reminder", contact, ts, send_after=remind_at, ref=code,
+                                 code=code, plate=plate, start=f"{start:%H:%M}")
         return self.reservation(code)
 
     def reservation(self, code: str) -> Optional[dict]:
@@ -204,8 +244,22 @@ class ParkingService:
             if cur.rowcount == 0:
                 raise ValueError(f"No active booking {code}")
             r = self.reservation(code)
-            self._event(ts, "reservation", f"Booking {code} cancelled; refund {r['prepaid_amount']:.2f}",
-                        r["plate"])
+            refund_status = "not needed"
+            if r["prepaid_amount"] > 0:
+                provider = "razorpay" if (r["payment_ref"] or "").startswith("pay_") else "manual"
+                self.conn.execute(
+                    """INSERT INTO payments (kind, reservation_id, provider, provider_ref, amount, status, created_at)
+                       VALUES ('refund',?,?,?,?,'pending',?)""",
+                    (r["id"], provider, f"REFUND-{code}", r["prepaid_amount"], iso(ts)))
+                refund_status = "pending"
+            self.conn.execute("UPDATE reservations SET refund_status=? WHERE id=?", (refund_status, r["id"]))
+            notify.cancel(self.conn, code, "booking_reminder")
+            self._event(ts, "reservation", f"Booking {code} cancelled; refund {r['prepaid_amount']:.2f} "
+                                           f"{refund_status}", r["plate"])
+            if r["contact"]:
+                self._notify("booking_cancelled", r["contact"], ts, ref=code, code=code,
+                             amount=self.money(r["prepaid_amount"]), refund_status=refund_status)
+            r = self.reservation(code)
         return r
 
     def _active_reservation(self, plate: str, ts: datetime) -> Optional[dict]:
@@ -241,6 +295,8 @@ class ParkingService:
             if "blacklist" in lists:
                 rid = self._review(ts, "entry", "blacklisted", vote, image)
                 self._event(ts, "alert", f"Blacklisted vehicle {plate} at entry", plate, severity="alert")
+                if self.cfg.notifications.operator_phone:
+                    self._notify("alert_blacklist", self.cfg.notifications.operator_phone, ts, plate=plate)
                 return Outcome("denied", False, f"{plate} is blacklisted; entry refused", review_id=rid)
 
             existing = self.open_ticket(plate)
@@ -253,6 +309,11 @@ class ParkingService:
                       else "reservation" if reservation else "visitor")
             if access == "visitor" and self.occupancy(ts)["available"] <= 0:
                 self._event(ts, "denied", f"Facility full; {plate} turned away", plate, severity="warning")
+                recent = self.conn.execute(
+                    "SELECT 1 FROM notifications WHERE template='alert_full' AND created_at > ?",
+                    (iso(ts - timedelta(minutes=30)),)).fetchone()
+                if self.cfg.notifications.operator_phone and not recent:  # at most one alert per 30 min
+                    self._notify("alert_full", self.cfg.notifications.operator_phone, ts)
                 return Outcome("denied", False, "Facility full")
 
             cur = self.conn.execute(
@@ -272,6 +333,13 @@ class ParkingService:
             where = f" via {lane}" if lane else ""
             self._event(ts, "entry", f"{plate} entered{where}{label}, ticket {ticket['token']}", plate,
                         ticket["id"], lane=lane)
+
+            acct = self._account_for_plate(plate)
+            if reservation and reservation["contact"]:
+                self._notify("booking_checked_in", reservation["contact"], ts, plate=plate,
+                             code=reservation["code"])
+            elif acct and acct["phone"]:
+                self._notify("entry_welcome", acct["phone"], ts, plate=plate, token=ticket["token"])
 
             rid = None
             if vote.confidence < self.cfg.plates.min_confidence:
@@ -322,9 +390,20 @@ class ParkingService:
                         closed["plate"], closed["id"], lane=lane)
             return Outcome("exited", True, f"{closed['plate']} exited ({stay}), no charge",
                            ticket=closed, fee=fee.to_dict(), review_id=review_id)
+        paid = self._try_wallet(closed, ts)
+        if paid:
+            self._event(ts, "exit", f"{closed['plate']} exited{where} after {stay}: "
+                                    f"{self.money(fee.total)} paid from wallet", closed["plate"], closed["id"],
+                        lane=lane)
+            return Outcome("exited", True, f"{closed['plate']} ({stay}): {self.money(fee.total)} paid from wallet",
+                           ticket=paid, fee=fee.to_dict(), review_id=review_id)
         self._event(ts, "exit", f"{closed['plate']} at exit{where} after {stay}: "
                                 f"{fee.total:.2f} {closed['currency']} due", closed["plate"], closed["id"],
                     lane=lane)
+        contact = self._contact_for_ticket(closed)
+        if contact:
+            self._notify("payment_due", contact, ts, plate=closed["plate"], duration=stay,
+                         amount=self.money(fee.total), pay_url=self.pay_url(closed["token"]))
         return Outcome("awaiting_payment", False,
                        f"{closed['plate']}: {stay}, {fee.total:.2f} {closed['currency']} due ({match_type} match)",
                        ticket=closed, fee=fee.to_dict(), review_id=review_id)
@@ -357,19 +436,207 @@ class ParkingService:
             return self._exit_outcome(closed, fee, "manual", ts)
 
     # ---------------------------------------------------------------- payment
-    def mark_paid(self, token: str, payment_ref: str = "", ts: Optional[datetime] = None) -> dict:
+    def mark_paid(self, token: str, payment_ref: str = "", ts: Optional[datetime] = None,
+                  provider: str = "counter") -> dict:
+        ts = ts or now()
+        with self.conn:
+            t = self._mark_paid(token, payment_ref, ts, provider)
+        return t
+
+    def _mark_paid(self, token: str, payment_ref: str, ts: datetime, provider: str,
+                   amount: Optional[float] = None, raw: Optional[str] = None) -> dict:
+        """Mark paid inside the caller's transaction."""
+        cur = self.conn.execute(
+            """UPDATE tickets SET payment_status='paid', paid_at=?, payment_ref=?
+               WHERE token=? AND status='exited' AND payment_status='unpaid'""",
+            (iso(ts), payment_ref, token))
+        if cur.rowcount == 0:
+            raise ValueError(f"No exited, unpaid ticket {token}")
+        t = self.ticket(token)
+        self.conn.execute(
+            """INSERT OR IGNORE INTO payments (kind, ticket_id, provider, provider_ref, amount, status, created_at, raw)
+               VALUES ('payment',?,?,?,?,'captured',?,?)""",
+            (t["id"], provider, payment_ref or f"{token}-{iso(ts)}", amount if amount is not None else t["fee"],
+             iso(ts), raw))
+        self._event(ts, "payment", f"{t['plate']} paid {t['fee']:.2f} {t['currency']} ({provider}); gate opened",
+                    t["plate"], t["id"])
+        contact = self._contact_for_ticket(t)
+        if contact and provider != "wallet":
+            self._notify("payment_receipt", contact, ts, plate=t["plate"], token=token, amount=self.money(t["fee"]))
+        return t
+
+    # ------------------------------------------------------- online payments
+    def record_payment(self, reference: str, provider: str, provider_ref: str, amount: float,
+                       raw: str = "", ts: Optional[datetime] = None) -> dict:
+        """Apply a gateway-confirmed payment. Safe to call twice for the same payment."""
+        ts = ts or now()
+        with self.conn:
+            dup = self._one("SELECT * FROM payments WHERE provider=? AND provider_ref=?", (provider, provider_ref))
+            if dup:
+                return {"status": "duplicate", "payment_id": dup["id"]}
+            if reference.startswith("TOPUP-"):
+                acct_id = int(reference.split("-", 1)[1])
+                acct = self._topup(acct_id, amount, provider, provider_ref, ts, raw)
+                return {"status": "topped_up", "account": acct}
+            if reference.startswith("BK-"):
+                r = self.reservation(reference)
+                if not r:
+                    raise ValueError(f"Unknown booking {reference}")
+                self.conn.execute("UPDATE reservations SET payment_ref=? WHERE id=?", (provider_ref, r["id"]))
+                self.conn.execute(
+                    """INSERT INTO payments (kind, reservation_id, provider, provider_ref, amount, status, created_at, raw)
+                       VALUES ('payment',?,?,?,?,'captured',?,?)""",
+                    (r["id"], provider, provider_ref, amount, iso(ts), raw))
+                self._event(ts, "payment", f"Booking {reference} prepaid {self.money(amount)} ({provider})", r["plate"])
+                return {"status": "booking_paid", "reservation": self.reservation(reference)}
+            t = self.ticket(reference)
+            if not t:
+                raise ValueError(f"Unknown payment reference {reference}")
+            if t["payment_status"] != "unpaid" or t["status"] != "exited":
+                # paid twice (e.g. counter + online): keep the money on record for a refund
+                self.conn.execute(
+                    """INSERT INTO payments (kind, ticket_id, provider, provider_ref, amount, status, created_at, raw)
+                       VALUES ('payment',?,?,?,?,'excess',?,?)""",
+                    (t["id"], provider, provider_ref, amount, iso(ts), raw))
+                self._event(ts, "alert", f"Extra payment {self.money(amount)} for {t['plate']} ({reference}); "
+                                         "refund needed", t["plate"], t["id"], "warning")
+                return {"status": "excess"}
+            if amount + 0.01 < t["fee"]:
+                self.conn.execute(
+                    """INSERT INTO payments (kind, ticket_id, provider, provider_ref, amount, status, created_at, raw)
+                       VALUES ('payment',?,?,?,?,'partial',?,?)""",
+                    (t["id"], provider, provider_ref, amount, iso(ts), raw))
+                self._event(ts, "alert", f"Partial payment {self.money(amount)} of {self.money(t['fee'])} "
+                                         f"for {t['plate']}", t["plate"], t["id"], "warning")
+                return {"status": "partial"}
+            t = self._mark_paid(reference, provider_ref, ts, provider, amount, raw)
+            return {"status": "paid", "ticket": t}
+
+    def payments(self, limit: int = 100) -> list[dict]:
+        return self._all("""SELECT p.*, t.token, t.plate FROM payments p LEFT JOIN tickets t ON t.id = p.ticket_id
+                            ORDER BY p.id DESC LIMIT ?""", (limit,))
+
+    # ------------------------------------------------------- wallet accounts
+    def create_account(self, name: str, phone: str = "", plates: Optional[list[str]] = None,
+                       credit_limit: float = 0.0, ts: Optional[datetime] = None) -> dict:
+        ts = ts or now()
+        if not name.strip():
+            raise ValueError("name is required")
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO accounts (name, phone, credit_limit, created_at) VALUES (?,?,?,?)",
+                (name.strip(), phone.strip(), max(credit_limit, 0.0), iso(ts)))
+            for p in plates or []:
+                self._link(cur.lastrowid, p)
+        return self.account(cur.lastrowid)
+
+    def _link(self, account_id: int, plate: str) -> None:
+        m = self.validator.validate(plate)
+        if not m:
+            raise ValueError(f"'{plate}' is not a valid plate")
+        owner = self._one("SELECT account_id FROM account_vehicles WHERE plate=?", (m.plate,))
+        if owner and owner["account_id"] != account_id:
+            raise ValueError(f"{m.plate} is already linked to another account")
+        self.conn.execute("INSERT OR IGNORE INTO account_vehicles (plate, account_id) VALUES (?,?)",
+                          (m.plate, account_id))
+
+    def link_vehicle(self, account_id: int, plate: str) -> dict:
+        with self.conn:
+            if not self._one("SELECT id FROM accounts WHERE id=?", (account_id,)):
+                raise ValueError(f"No account {account_id}")
+            self._link(account_id, plate)
+        return self.account(account_id)
+
+    def unlink_vehicle(self, account_id: int, plate: str) -> dict:
+        with self.conn:
+            cur = self.conn.execute("DELETE FROM account_vehicles WHERE account_id=? AND plate=?",
+                                    (account_id, normalize(plate)))
+            if cur.rowcount == 0:
+                raise ValueError(f"{plate} is not linked to account {account_id}")
+        return self.account(account_id)
+
+    def account(self, account_id: int) -> dict:
+        a = self._one("SELECT * FROM accounts WHERE id=?", (account_id,))
+        if not a:
+            raise ValueError(f"No account {account_id}")
+        a["plates"] = [r[0] for r in self.conn.execute(
+            "SELECT plate FROM account_vehicles WHERE account_id=? ORDER BY plate", (account_id,))]
+        a["transactions"] = self._all(
+            "SELECT * FROM wallet_transactions WHERE account_id=? ORDER BY id DESC LIMIT 20", (account_id,))
+        return a
+
+    def accounts(self) -> list[dict]:
+        rows = self._all("SELECT * FROM accounts ORDER BY id DESC")
+        for a in rows:
+            a["plates"] = [r[0] for r in self.conn.execute(
+                "SELECT plate FROM account_vehicles WHERE account_id=? ORDER BY plate", (a["id"],))]
+        return rows
+
+    def topup(self, account_id: int, amount: float, provider: str = "counter", provider_ref: str = "",
+              ts: Optional[datetime] = None) -> dict:
+        ts = ts or now()
+        with self.conn:
+            return self._topup(account_id, amount, provider, provider_ref or f"TOPUP-{account_id}-{iso(ts)}", ts)
+
+    def _topup(self, account_id: int, amount: float, provider: str, provider_ref: str, ts: datetime,
+               raw: Optional[str] = None) -> dict:
+        if amount <= 0:
+            raise ValueError("top-up amount must be positive")
+        a = self._one("SELECT * FROM accounts WHERE id=?", (account_id,))
+        if not a:
+            raise ValueError(f"No account {account_id}")
+        bal = round(a["balance"] + amount, 2)
+        self.conn.execute("UPDATE accounts SET balance=? WHERE id=?", (bal, account_id))
+        self.conn.execute(
+            """INSERT INTO wallet_transactions (account_id, ts, amount, kind, ref, balance_after)
+               VALUES (?,?,?,'topup',?,?)""", (account_id, iso(ts), amount, provider_ref, bal))
+        self.conn.execute(
+            """INSERT INTO payments (kind, account_id, provider, provider_ref, amount, status, created_at, raw)
+               VALUES ('topup',?,?,?,?,'captured',?,?)""", (account_id, provider, provider_ref, amount, iso(ts), raw))
+        self._event(ts, "payment", f"Wallet top-up {self.money(amount)} for {a['name']}")
+        if a["phone"]:
+            self._notify("topup_receipt", a["phone"], ts, amount=self.money(amount), balance=self.money(bal))
+        return self.account(account_id)
+
+    def _try_wallet(self, ticket: dict, ts: datetime) -> Optional[dict]:
+        """FASTag-style auto-pay: debit the plate's wallet if it can cover the fee."""
+        acct = self._account_for_plate(ticket["plate"])
+        fee = ticket["fee"] or 0
+        if not acct or not acct["auto_pay"] or acct["balance"] + acct["credit_limit"] < fee:
+            return None
+        bal = round(acct["balance"] - fee, 2)
+        self.conn.execute("UPDATE accounts SET balance=? WHERE id=?", (bal, acct["id"]))
+        cur = self.conn.execute(
+            """INSERT INTO wallet_transactions (account_id, ts, amount, kind, ticket_id, ref, balance_after)
+               VALUES (?,?,?,'debit',?,?,?)""", (acct["id"], iso(ts), -fee, ticket["id"], ticket["token"], bal))
+        paid = self._mark_paid(ticket["token"], f"WALLET-{cur.lastrowid}", ts, "wallet", fee)
+        if acct["phone"]:
+            self._notify("wallet_debit", acct["phone"], ts, plate=ticket["plate"],
+                         amount=self.money(fee), duration=_duration(ticket["duration_minutes"]),
+                         balance=self.money(bal))
+            if bal < self.cfg.payment.low_balance_alert <= acct["balance"]:
+                self._notify("low_balance", acct["phone"], ts, balance=self.money(bal))
+        return paid
+
+    # ------------------------------------------------------------- refunds
+    def refunds(self) -> list[dict]:
+        return self._all("""SELECT p.*, r.code, r.plate FROM payments p LEFT JOIN reservations r
+                            ON r.id = p.reservation_id WHERE p.kind='refund' ORDER BY p.id DESC""")
+
+    def complete_refund(self, refund_id: int, provider_ref: str = "", ts: Optional[datetime] = None) -> dict:
         ts = ts or now()
         with self.conn:
             cur = self.conn.execute(
-                """UPDATE tickets SET payment_status='paid', paid_at=?, payment_ref=?
-                   WHERE token=? AND status='exited' AND payment_status='unpaid'""",
-                (iso(ts), payment_ref, token))
+                "UPDATE payments SET status='processed', provider_ref=COALESCE(NULLIF(?, ''), provider_ref) "
+                "WHERE id=? AND kind='refund' AND status='pending'", (provider_ref, refund_id))
             if cur.rowcount == 0:
-                raise ValueError(f"No exited, unpaid ticket {token}")
-            t = self.ticket(token)
-            self._event(ts, "payment", f"{t['plate']} paid {t['fee']:.2f} {t['currency']}; gate opened",
-                        t["plate"], t["id"])
-        return t
+                raise ValueError(f"No pending refund {refund_id}")
+            r = self._one("SELECT * FROM payments WHERE id=?", (refund_id,))
+            if r["reservation_id"]:
+                self.conn.execute("UPDATE reservations SET refund_status='processed' WHERE id=?",
+                                  (r["reservation_id"],))
+            self._event(ts, "payment", f"Refund {self.money(r['amount'])} processed")
+        return r
 
     # ----------------------------------------------------------------- review
     def pending_reviews(self) -> list[dict]:

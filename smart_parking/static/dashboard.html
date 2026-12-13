@@ -135,6 +135,28 @@
     <table style="margin-top:10px"><thead><tr><th>Code</th><th>Plate</th><th>Window</th><th>Prepaid</th><th>Status</th><th></th></tr></thead><tbody id="bookings"></tbody></table>
   </section>
   <section class="panel w6">
+    <h2>Wallet accounts · auto-pay at exit</h2>
+    <div class="row">
+      <input id="aName" placeholder="Name / company" size="14">
+      <input id="aPhone" placeholder="+91…" size="12">
+      <input id="aPlate" placeholder="Plate" size="11">
+      <input id="aBal" placeholder="Top-up" size="6" type="number" min="0">
+      <button onclick="addAccount()">Create</button>
+    </div>
+    <div class="result" id="aResult" style="display:none"></div>
+    <table><thead><tr><th>Account</th><th>Vehicles</th><th>Balance</th><th></th></tr></thead><tbody id="accounts"></tbody></table>
+  </section>
+  <section class="panel w6">
+    <h2>Payments &amp; notifications</h2>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+      <div><div class="muted" style="font-size:12px;margin-bottom:4px">Recent payments</div><ul id="payments" style="list-style:none;margin:0;padding:0;font-size:13px;max-height:230px;overflow:auto"></ul></div>
+      <div><div class="muted" style="font-size:12px;margin-bottom:4px">Messages sent</div><ul id="notes" style="list-style:none;margin:0;padding:0;font-size:13px;max-height:230px;overflow:auto"></ul></div>
+    </div>
+    <div class="muted" style="font-size:12px;margin:10px 0 4px">Refunds</div>
+    <table><tbody id="refunds"></tbody></table>
+  </section>
+
+  <section class="panel w6">
     <h2>Passes, VIP &amp; blacklist</h2>
     <div class="row">
       <input id="lPlate" placeholder="Plate" size="14">
@@ -289,6 +311,37 @@ async function loadBookings() {
     || '<tr><td colspan="6" class="muted">No bookings</td></tr>';
 }
 
+async function loadAccounts() {
+  const rows = await api('/api/accounts');
+  $('accounts').innerHTML = rows.map(a => `<tr><td>${esc(a.name)}<br><span class="muted">${esc(a.phone || '')}</span></td>
+    <td>${a.plates.map(p => plateTag(p)).join(' ') || '<span class="muted">none</span>'}</td>
+    <td style="color:${a.balance < 100 ? 'var(--warn)' : ''}">${money(a.balance)}${a.credit_limit ? `<br><span class="muted">+${money(a.credit_limit)} credit</span>` : ''}</td>
+    <td><input id="tu${a.id}" type="number" min="1" placeholder="₹" style="width:70px"> <button class="ghost" onclick="topup(${a.id})">Top up</button></td></tr>`).join('')
+    || '<tr><td colspan="4" class="muted">No accounts. Regular visitors and fleets can pay automatically at exit.</td></tr>';
+}
+async function loadPayments() {
+  const [pays, notes, refunds] = await Promise.all([api('/api/payments?limit=15'), api('/api/notifications?limit=15'), api('/api/refunds')]);
+  $('payments').innerHTML = pays.map(p => `<li style="padding:4px 0;border-bottom:1px solid var(--line)"><b>${money(p.amount)}</b> ${esc(p.kind)} · ${esc(p.provider)}
+    <span class="tag">${esc(p.status)}</span><br><span class="muted">${p.plate ? esc(p.plate) + ' · ' : ''}${hhmm(p.created_at)}</span></li>`).join('') || '<li class="muted">None yet</li>';
+  $('notes').innerHTML = notes.map(n => `<li style="padding:4px 0;border-bottom:1px solid var(--line)"><span class="tag">${esc(n.channel)}</span> <span class="tag">${esc(n.status)}</span> ${esc(n.recipient || '')}<br><span class="muted">${esc(n.message)}</span></li>`).join('') || '<li class="muted">None yet</li>';
+  $('refunds').innerHTML = refunds.map(r => `<tr><td>${esc(r.code || '')}</td><td>${money(r.amount)}</td><td><span class="tag">${esc(r.status)}</span></td>
+    <td>${r.status === 'pending' ? `<button class="ghost" onclick="processRefund(${r.id})">Refund</button>` : ''}</td></tr>`).join('') || '<tr><td class="muted">No refunds</td></tr>';
+}
+async function addAccount() {
+  const el = $('aResult'); el.style.display = 'block';
+  try {
+    const plate = $('aPlate').value.trim();
+    const a = await api('/api/accounts', {method:'POST', body:JSON.stringify({name:$('aName').value, phone:$('aPhone').value,
+      plates: plate ? [plate] : [], initial_balance: Number($('aBal').value || 0)})});
+    show('aResult', 'ok', `Account #${a.id} created · balance ${money(a.balance)}. Linked cars now pay automatically at exit.`); refresh();
+  } catch (e) { show('aResult', 'bad', esc(e.message)); }
+}
+async function topup(id) {
+  try { await api(`/api/accounts/${id}/topup`, {method:'POST', body:JSON.stringify({amount:Number($('tu' + id).value)})}); refresh(); }
+  catch (e) { alertErr(e); }
+}
+async function processRefund(id) { try { await api(`/api/refunds/${id}/process`, {method:'POST', body:'{}'}); refresh(); } catch (e) { alertErr(e); } }
+
 async function loadLists() {
   const rows = await api('/api/lists');
   $('lists').innerHTML = rows.map(l => `<tr><td>${plateTag(l.plate)}</td><td><span class="tag ${esc(l.list_type)}">${esc(l.list_type)}</span></td>
@@ -352,7 +405,7 @@ async function removeList(type, plate) { try { await api(`/api/lists/${type}/${p
 function alertErr(e) { show('gResult', 'bad', esc(e.message)); }
 
 let pending = null;
-function refresh() { clearTimeout(pending); pending = setTimeout(() => Promise.all([loadStats(), loadParked(), loadReviews(), loadBookings(), loadLists()]).catch(console.error), 150); }
+function refresh() { clearTimeout(pending); pending = setTimeout(() => Promise.all([loadStats(), loadParked(), loadReviews(), loadBookings(), loadLists(), loadAccounts(), loadPayments()]).catch(console.error), 150); }
 
 function connect(after) {
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/events?after=${after}`);

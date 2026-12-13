@@ -106,10 +106,39 @@ class MatchingConfig:
     allow_fuzzy_exit: bool = True
 
 
+def secret(value: Optional[str]) -> str:
+    """Config values written as `env:NAME` are read from the environment,
+    so API keys never have to be committed in config.yaml."""
+    import os
+
+    if value and str(value).startswith("env:"):
+        return os.environ.get(str(value)[4:], "")
+    return value or ""
+
+
 @dataclass
 class PaymentConfig:
     upi_vpa: str = ""
     payee_name: str = "Parking"
+    gateway: str = "none"                 # none | razorpay
+    razorpay_key_id: str = "env:RAZORPAY_KEY_ID"
+    razorpay_key_secret: str = "env:RAZORPAY_KEY_SECRET"
+    webhook_secret: str = "env:PAYMENT_WEBHOOK_SECRET"
+    public_url: str = "http://localhost:8000"   # used for payment-link callbacks
+    low_balance_alert: float = 100.0      # warn wallet owners below this balance
+
+
+@dataclass
+class NotificationConfig:
+    channels: list = field(default_factory=lambda: ["log"])  # log | webhook | sms | whatsapp
+    webhook_url: str = ""
+    twilio_account_sid: str = "env:TWILIO_ACCOUNT_SID"
+    twilio_auth_token: str = "env:TWILIO_AUTH_TOKEN"
+    sms_from: str = "env:TWILIO_SMS_FROM"
+    whatsapp_from: str = "env:TWILIO_WHATSAPP_FROM"
+    operator_phone: str = ""              # receives alerts (blacklisted vehicles, facility full)
+    reminder_minutes_before: int = 30
+    max_attempts: int = 5
 
 
 @dataclass
@@ -173,6 +202,7 @@ class Config:
     reports: ReportConfig = field(default_factory=ReportConfig)
     tracking: TrackingConfig = field(default_factory=TrackingConfig)
     forecast: ForecastConfig = field(default_factory=ForecastConfig)
+    notifications: NotificationConfig = field(default_factory=NotificationConfig)
     lanes: list = field(default_factory=list)
 
     def __post_init__(self):

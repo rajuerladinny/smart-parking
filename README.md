@@ -20,6 +20,9 @@ review queue instead of holding up the lane.
 | **Pre-booking** | Customers book a slot and prepay. The slot is held during their arrival window, and the gate recognises the plate with no code needed. On exit only the overstay is charged. Unused bookings expire as no-shows. |
 | **Passes, VIP and blacklist** | Monthly passes and VIPs exit free and still get in when the car park is full. Blacklisted plates are refused and raise an alert. |
 | **UPI payment** | The exit ticket shows a UPI QR code that works with GPay, PhonePe, Paytm and BHIM. The barrier opens once the ticket is paid. |
+| **Wallet accounts** | Accounts work like FASTag: regular visitors and fleets link their plates and the exit fee is taken from their wallet automatically, so the barrier just opens. Top-ups can be paid online, and an optional credit limit allows post-paid corporate accounts. |
+| **Online payments** | Razorpay payment links take UPI, cards and netbanking. A signed webhook marks the ticket paid and opens the gate. Duplicate deliveries are ignored, and partial or extra payments are flagged. Refunds for cancelled bookings go back through the gateway. |
+| **Notifications** | Sends SMS and WhatsApp messages through Twilio, posts to a webhook (e.g. a Slack or CRM bridge), or writes to the log. Covers booking confirmations, reminders 30 minutes before a booking, exit receipts and payment links, wallet debits and low-balance warnings, and operator alerts for blacklisted cars or a full car park. Messages go through an outbox with retries, so a slow SMS provider never holds up the barrier. |
 | **Review queue** | Low-confidence reads, unreadable plates, fuzzy exit matches and exits with no matching entry all land here. Entry and exit photos show side by side. One click confirms, fixes the plate, or matches the car to a ticket. |
 | **Multi-lane tracking** | ByteTrack keeps an ID on every plate, so one camera can read several cars at once. Lanes are drawn as polygons and marked entry or exit, so a single camera can cover an in lane and an out lane. |
 | **Occupancy forecast** | Predicts the next 12 hours from weekday/hour patterns plus today's trend, with an 80 % range. Warns *"expected full around 14:00"* ahead of time. On simulated history the average error is about 5 cars. |
@@ -62,6 +65,22 @@ lanes:
 
 Camera workers and the dashboard share one SQLite database in WAL mode. Run one worker per gate next to `serve`.
 
+## Payments and notifications setup
+
+```yaml
+payment:
+  gateway: razorpay
+  razorpay_key_id: env:RAZORPAY_KEY_ID          # values starting with env: are read from the environment
+  razorpay_key_secret: env:RAZORPAY_KEY_SECRET
+  webhook_secret: env:PAYMENT_WEBHOOK_SECRET
+  public_url: https://parking.example.com
+notifications:
+  channels: [sms, whatsapp, webhook]
+  operator_phone: "+91XXXXXXXXXX"
+```
+
+In the Razorpay dashboard, add a webhook pointing at `https://<your host>/api/payments/webhook/razorpay` for the `payment_link.paid` and `payment.captured` events, using the same secret. Keys never go in the repo.
+
 ## CLI
 
 ```
@@ -72,6 +91,8 @@ book PLATE START END      pre-book a slot
 list pass|vip|blacklist   manage plate lists
 pay TOKEN                 mark paid
 forecast                  occupancy forecast for the next 12 hours
+account NAME --plate --topup   wallet account with auto-pay
+notifications | notify-worker  outbox status / send queued messages
 status | reviews | export
 ```
 
@@ -93,6 +114,8 @@ smart_parking/
   pricing.py       fee engine with itemised breakdown
   parking.py       gate decisions, tickets, bookings, lists, review, stats
   payments.py      UPI deep links + QR codes
+  gateway.py       Razorpay payment links, webhook verification, refunds
+  notifications.py outbox, SMS/WhatsApp (Twilio), webhook, retries
   api.py           FastAPI REST + WebSocket
   static/          dashboard + mobile ticket page
   demo.py          traffic simulator
@@ -107,4 +130,4 @@ pip install -r requirements-dev.txt && pytest
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md). Coming next: payment gateway webhooks and notifications, then operator roles with an audit log, then edge deployment.
+See [ROADMAP.md](ROADMAP.md). Coming next: operator logins with roles and an audit log, support for several sites, then edge deployment.
