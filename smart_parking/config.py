@@ -239,6 +239,25 @@ class EdgeConfig:
 @dataclass
 class ReportConfig:
     out_dir: str = "reports"
+    insights_days: int = 28                 # period covered by the insights report
+    schedule: str = "off"                   # off | daily | weekly
+    send_at: str = "07:00"                  # local time the scheduled report goes out
+    weekday: str = "mon"                    # for weekly reports
+    email_to: list = field(default_factory=list)
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = "env:SMTP_USER"
+    smtp_password: str = "env:SMTP_PASSWORD"
+    smtp_from: str = ""
+    smtp_starttls: bool = True
+
+    def __post_init__(self):
+        if self.schedule not in ("off", "daily", "weekly"):
+            raise ValueError("reports.schedule must be off, daily or weekly")
+        self.weekday = self.weekday.lower()[:3]
+        if self.weekday not in DAYS:
+            raise ValueError("reports.weekday must be a day name")
+        _minutes(self.send_at)
 
 
 @dataclass

@@ -131,6 +131,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--target-fps", type=float, default=10.0, help="frames per second each lane needs")
     s.add_argument("--no-ocr", action="store_true")
     s.add_argument("--json", action="store_true")
+    s = sub.add_parser("insights", help="analytics and pricing recommendations; PDF/HTML/email report")
+    s.add_argument("--days", type=int, help="period to analyse (default: reports.insights_days)")
+    s.add_argument("--pdf", help="write the PDF report here")
+    s.add_argument("--html", help="write the HTML report here")
+    s.add_argument("--send", action="store_true", help="email the report now (reports.email_to)")
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("copy-db", help="copy all parking data to another database (e.g. SQLite -> PostgreSQL)")
     s.add_argument("target", help="postgresql://... URL or SQLite path; must be empty")
 
@@ -211,7 +217,10 @@ def main(argv: list[str] | None = None) -> int:
                       "  python -m smart_parking user add <name> --role admin")
         import threading as _t
         from .health import run_health_checks
+        from .insight_report import scheduler_loop
         from .notifications import Dispatcher
+        if cfg.reports.schedule != "off":
+            _t.Thread(target=scheduler_loop, args=(app.state.services, app.state.lock, stop), daemon=True).start()
         _t.Thread(target=run_health_checks, args=(app.state.services, app.state.lock, stop,
                                                   cfg.health.check_interval_seconds), daemon=True).start()
         for svc in app.state.services.values():
@@ -315,6 +324,32 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  {c['status']:<9} {c['camera_id']:<20} {c['gate'] or '-':<6} lane={c['lane'] or '-':<8} "
                       f"{c['fps'] or 0:5.1f} FPS  read {rr:>4}  backlog {c['backlog'] or 0:<4} "
                       f"seen {c['seconds_since_seen']}s ago")
+        elif args.cmd == "insights":
+            from . import insight_report
+            from .insights import analytics, recommendations
+            a = analytics(conn, cfg, None, args.days or cfg.reports.insights_days)
+            recs = recommendations(conn, cfg, a=a)
+            if args.json:
+                print(json.dumps({"analytics": a, "recommendations": recs}, indent=2))
+            else:
+                print(f"{cfg.facility.name}: {a['period']['start'][:10]} to {a['period']['end'][:10]}")
+                for k, v in insight_report.kpis(a):
+                    print(f"  {k:<24} {v}")
+                print(f"\n{len(recs)} recommendation(s)")
+                for i, r in enumerate(recs, 1):
+                    print(f"  {i}. [{r['priority']}] {r['title']}\n     {r['detail']}")
+                    if r["change"]:
+                        print(f"     change: {insight_report._change_text(r['change'])}")
+            if args.html:
+                with open(args.html, "w") as f:
+                    f.write(insight_report.build_html(a, recs, cfg.facility.name))
+                print(f"HTML report: {args.html}")
+            if args.pdf:
+                with open(args.pdf, "wb") as f:
+                    f.write(insight_report.build_pdf(a, recs, cfg.facility.name))
+                print(f"PDF report: {args.pdf}")
+            if args.send:
+                print("emailed to", ", ".join(insight_report.send_report(conn, cfg)))
         elif args.cmd == "copy-db":
             from .db import copy_database
             counts = copy_database(conn, connect(args.target))
@@ -364,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "export":
             for name, path in export_csv(conn, args.out_dir or cfg.reports.out_dir).items():
                 print(f"{name}: {path}")
-    except ValueError as e:
+    except (ValueError, RuntimeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     finally:
