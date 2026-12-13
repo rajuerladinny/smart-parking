@@ -6,9 +6,12 @@ API docs are at /docs.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import contextvars
 import json
 import threading
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -17,7 +20,9 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocket
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
+from . import __version__
 from . import auth as authz
+from . import health
 from .config import Config, load_config, secret, site_configs
 from .gateway import RazorpayGateway, parse_webhook, verify_signature
 from .db import connect
@@ -41,6 +46,26 @@ class GateRead(BaseModel):
     image: Optional[str] = None
     confidence: Optional[float] = Field(None, ge=0, le=1, description="vote confidence from a camera worker")
     lane: Optional[str] = None
+    event_id: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9_-]{8,64}$",
+                                    description="unique id from the camera; resending it is safe (no double count)")
+    camera_id: Optional[str] = Field(None, max_length=64)
+    image_jpeg: Optional[str] = Field(None, max_length=2_100_000, description="base64 JPEG of the best frame")
+    offline_decision: Optional[str] = Field(None, description="open | hold: what the edge device did while offline")
+
+
+class HeartbeatIn(BaseModel):
+    camera_id: str = Field(..., pattern=r"^[A-Za-z0-9_.:-]{1,64}$")
+    gate: Optional[str] = None
+    lane: Optional[str] = None
+    fps: Optional[float] = None
+    frames: Optional[int] = None
+    detections: Optional[int] = None
+    plates_read: Optional[int] = None
+    vehicles: Optional[int] = None
+    backlog: Optional[int] = None
+    oldest_queued: Optional[str] = None
+    version: Optional[str] = None
+    uptime_seconds: Optional[int] = None
 
 
 class BookingIn(BaseModel):
@@ -161,7 +186,7 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=N
     store = auth_store or authz.AuthStore(cfg.security.auth_database, cfg.security.session_hours)
     lock = threading.Lock()
     gw = gateway or (RazorpayGateway(cfg.payment) if cfg.payment.gateway == "razorpay" else None)
-    app = FastAPI(title="Smart Parking API", version="0.2.0",
+    app = FastAPI(title="Smart Parking API", version=__version__,
                   description="ANPR smart parking: gates, tickets, bookings, passes, payments, review.")
     app.state.service = svc
     app.state.lock = lock
@@ -251,14 +276,90 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=N
         return FileResponse(path)
 
     # ---------------------------------------------------------- gates
+    def save_upload(body: GateRead, gate: str) -> Optional[str]:
+        if not body.image_jpeg:
+            return body.image
+        try:
+            data = base64.b64decode(body.image_jpeg, validate=True)
+        except (binascii.Error, ValueError):
+            raise HTTPException(400, "image_jpeg is not valid base64")
+        if not data.startswith(b"\xff\xd8"):
+            raise HTTPException(400, "image_jpeg must be a JPEG")
+        folder = Path(svc.cfg.frames_dir)
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{gate}_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}.jpg"
+        path.write_bytes(data)
+        return str(path)
+
+    def gate_event(gate: str, body: GateRead) -> dict:
+        vote = vote_for(body)
+        with lock:
+            if body.event_id:
+                row = svc.conn.execute("SELECT response FROM gate_events WHERE event_id=?",
+                                       (body.event_id,)).fetchone()
+                if row:  # a resend after a timeout or an outage: answer as before, change nothing
+                    return {**json.loads(row[0]), "replayed": True}
+            image = save_upload(body, gate)
+            try:
+                if gate == "entry":
+                    o = svc.record_entry(vote, body.time, image, body.vehicle_type, body.plate_category, body.lane)
+                else:
+                    o = svc.record_exit(vote, body.time, image, body.lane)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            out = _outcome(o)
+            received = datetime.now().replace(microsecond=0)
+            delay = (received - body.time.replace(tzinfo=None)).total_seconds() if body.time else 0.0
+            if body.offline_decision:
+                out["offline_decision"] = body.offline_decision
+                if body.offline_decision == "open" and not o.gate_open:
+                    # the barrier opened during an outage for a car the server would have stopped
+                    plate = vote.plate or vote.best_raw or "unreadable plate"
+                    svc._event(received, "alert", f"Offline {gate}: {plate} was let through by the edge device, "
+                               f"but the server says: {o.message}", plate=vote.plate, severity="alert",
+                               lane=body.lane)
+            if body.event_id:
+                svc.conn.execute(
+                    "INSERT INTO gate_events (event_id, gate, camera_id, event_time, received_at, delayed_seconds, "
+                    "response) VALUES (?,?,?,?,?,?,?)",
+                    (body.event_id, gate, body.camera_id, body.time.isoformat() if body.time else None,
+                     received.isoformat(), round(delay, 1), json.dumps(out, default=str)))
+            svc.conn.commit()
+            return out
+
     @app.post("/api/gate/entry", tags=["gates"])
     def gate_entry(body: GateRead):
-        return _outcome(run(svc.record_entry, vote_for(body), body.time, body.image,
-                            body.vehicle_type, body.plate_category, body.lane))
+        return gate_event("entry", body)
 
     @app.post("/api/gate/exit", tags=["gates"])
     def gate_exit(body: GateRead):
-        return _outcome(run(svc.record_exit, vote_for(body), body.time, body.image, body.lane))
+        return gate_event("exit", body)
+
+    # ---------------------------------------------------------- cameras
+    @app.post("/api/cameras/heartbeat", tags=["cameras"])
+    def heartbeat(body: HeartbeatIn, request: Request):
+        with lock:
+            cam = health.record_heartbeat(svc, body.model_dump(), address=request.client.host if request.client else "")
+        return {"status": cam["status"], "server_time": datetime.now().isoformat(timespec="seconds")}
+
+    @app.get("/api/cameras", tags=["cameras"])
+    def cameras():
+        with lock:
+            cams = health.check_cameras(svc)
+        late = svc.conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(delayed_seconds), 0) FROM gate_events "
+            "WHERE delayed_seconds > 60 AND received_at >= ?",
+            (datetime.now().strftime("%Y-%m-%d"),)).fetchone()
+        return {"cameras": cams, "replayed_today": late[0], "max_delay_seconds": late[1]}
+
+    @app.delete("/api/cameras/{camera_id}", tags=["cameras"])
+    def forget_camera(camera_id: str):
+        with lock:
+            try:
+                health.remove_camera(svc, camera_id)
+            except ValueError as e:
+                raise HTTPException(404, str(e))
+        return {"removed": camera_id}
 
     @app.post("/api/tickets/{token}/manual-exit", tags=["gates"])
     def manual_exit(token: str):

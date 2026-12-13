@@ -1,0 +1,2 @@
+# Optional PostgreSQL backend (database: postgresql://...)
+psycopg[binary]>=3.2

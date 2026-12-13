@@ -224,12 +224,39 @@ def _run_actions(svc, cfg, rng, actions, end, images) -> dict:
     return counts
 
 
+def demo_cameras() -> list[dict]:
+    lanes = [(lane, "entry") for lane in ENTRY_LANES] + [(lane, "exit") for lane in EXIT_LANES]
+    cams = [{"camera_id": f"edge-cam-{i + 1}", "gate": gate, "lane": lane, "fps": 14.0 if gate == "entry" else 12.0}
+            for i, (lane, gate) in enumerate(lanes)]
+    for c in cams:
+        c.update(frames=0, detections=0, plates_read=0, vehicles=0, uptime_seconds=0, version="demo")
+    return cams
+
+
+def _demo_heartbeats(svc: ParkingService, cams: list[dict], rng: random.Random) -> None:
+    """Simulated edge devices: one lane camera drops out now and then and comes back."""
+    from .health import check_cameras, record_heartbeat
+    for i, c in enumerate(cams):
+        if i == len(cams) - 1 and (time.time() // 300) % 4 == 3:
+            continue   # last camera goes quiet for 5 minutes in every 20 so the alert shows
+        n = rng.randint(60, 110)
+        c["frames"] += n
+        c["detections"] += n // 6
+        c["plates_read"] += int(n // 6 * rng.uniform(0.86, 0.97))
+        c["vehicles"] += rng.randint(0, 1)
+        c["uptime_seconds"] += 6
+        record_heartbeat(svc, {**c, "fps": round(c["fps"] + rng.uniform(-1.5, 1.5), 1), "backlog": 0})
+    check_cameras(svc)
+
+
 def live_traffic(svc: ParkingService, cfg: Config, lock: threading.Lock,
                  stop: threading.Event, interval: float = 6.0, seed: int = 99) -> None:
     """Background thread: keep cars arriving and leaving so the dashboard moves."""
     rng = random.Random(seed)
+    cams = demo_cameras()
     while not stop.wait(rng.uniform(interval * 0.5, interval * 1.5)):
         with lock:
+            _demo_heartbeats(svc, cams, rng)
             parked = svc.open_tickets()
             try:
                 if parked and (rng.random() < 0.45 or len(parked) > cfg.facility.capacity * 0.85):

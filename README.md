@@ -105,6 +105,43 @@ python -m smart_parking process rtsp://cam1 --gate entry --site mall \
 
 With `serve --demo` and auth on, a demo admin is created with a random password, which is printed in the server console.
 
+## Edge devices and scale-out
+
+Run each gate camera on a small device beside the barrier (Raspberry Pi 5, Jetson Orin, mini PC).
+It keeps working when the network drops: events are buffered locally and replayed in order,
+and the server ignores duplicates, so nothing is lost or counted twice.
+
+```bash
+# on the server: a key the device can use only for gate events and heartbeats
+python -m smart_parking apikey gate-a-in
+# on the device
+export SMART_PARKING_API_KEY=spk_...
+python -m smart_parking edge rtsp://192.168.1.21/stream1 --gate entry --lane "Lane 1 (in)" \
+    --server https://parking.example.com --camera-id gate-a-in
+python -m smart_parking edge-status            # what is waiting in the offline buffer
+```
+
+While offline the barrier follows `edge.offline_entry` (default `open`) and `edge.offline_exit`
+(default `hold`, the attendant lets the car out and the fee is settled later). The dashboard's
+**Cameras** panel shows FPS, read rate and buffer size for every device, and a camera that stops
+reporting raises a "camera dark" alert. Docker: `Dockerfile.edge` and `docker-compose.edge.yml`
+(two lanes on one device).
+
+Make the model fast on the device, then measure it:
+
+```bash
+python -m smart_parking export-model models/plate_yolo.pt --format engine --half   # Jetson (TensorRT)
+python -m smart_parking export-model models/plate_yolo.pt --format ncnn            # Raspberry Pi CPU
+python -m smart_parking benchmark --weights models/plate_yolo.engine --source gate.mp4
+```
+
+For a Hailo-8/8L, export `--format onnx` and compile it with Hailo's Dataflow Compiler.
+
+**PostgreSQL.** One server per site is fine on SQLite. To run several API servers on shared
+data, set `database: env:DATABASE_URL` (and `security.auth_database` the same) with a
+`postgresql://` URL, `pip install -r requirements-postgres.txt`, and copy existing data once
+with `python -m smart_parking copy-db postgresql://...`. See `docker-compose.postgres.yml`.
+
 ## CLI
 
 ```
@@ -118,6 +155,12 @@ forecast                  occupancy forecast for the next 12 hours
 account NAME --plate --topup   wallet account with auto-pay
 notifications | notify-worker  outbox status / send queued messages
 user add|list / apikey / audit operator logins, camera keys, audit log
+edge SOURCE --gate        edge device: offline buffer + heartbeats to a central server
+edge-status [--flush]     what the device has buffered
+cameras                   camera health (online / degraded / dark)
+export-model WEIGHTS      ONNX / TensorRT / OpenVINO / NCNN export
+benchmark                 per-stage latency and lanes per device
+copy-db URL               copy data to another database (e.g. PostgreSQL)
 status | reviews | export
 ```
 
@@ -143,6 +186,10 @@ smart_parking/
   notifications.py outbox, SMS/WhatsApp (Twilio), webhook, retries
   auth.py          users, roles, sessions, API keys, audit log, permissions
   remote.py        camera worker → central server over HTTPS
+  edge.py          edge agent: offline outbox, replay, heartbeats
+  health.py        camera heartbeats and "camera dark" alerts
+  bench.py         model export + device benchmark
+  db.py / pg.py    SQLite storage, optional PostgreSQL adapter
   api.py           FastAPI REST + WebSocket
   static/          dashboard + mobile ticket page
   demo.py          traffic simulator
@@ -153,6 +200,8 @@ tests/             pytest suite (engine, pricing, voting, API, pipeline)
 
 ```bash
 pip install -r requirements-dev.txt && pytest
+# the same suite on PostgreSQL (each test gets its own schema)
+SMART_PARKING_TEST_POSTGRES=postgresql://user:pass@localhost/sp_test pytest
 ```
 
 ## Roadmap

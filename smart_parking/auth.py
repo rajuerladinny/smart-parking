@@ -107,11 +107,8 @@ def _sha(token: str) -> str:
 
 class AuthStore:
     def __init__(self, path: str | Path, session_hours: int = 12):
-        if str(path) != ":memory:":
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=10)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.executescript(SCHEMA)
+        from .db import open_db
+        self.conn = open_db(path, SCHEMA)
         self.session_hours = session_hours
         self.lock = threading.Lock()
 
@@ -257,7 +254,7 @@ PUBLIC = [
     ("POST", r"/api/payments/webhook/.+"),       # protected by the gateway's signature
     ("POST", r"/api/auth/(login|logout)"), ("GET", r"/api/auth/me"), ("GET", r"/api/sites"),
 ]
-CAMERA = [("POST", r"/api/gate/(entry|exit)")]
+CAMERA = [("POST", r"/api/gate/(entry|exit)"), ("POST", r"/api/cameras/heartbeat")]
 ATTENDANT = [
     ("POST", r"/api/gate/(entry|exit)"), ("POST", r"/api/tickets/[^/]+/(manual-exit|pay)"),
     ("POST", r"/api/reviews/\d+/resolve"), ("POST", r"/api/reservations"), ("DELETE", r"/api/reservations/[^/]+"),

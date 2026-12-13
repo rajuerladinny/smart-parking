@@ -21,7 +21,7 @@ class Detection:
 class PlateDetector:
     """Wraps an Ultralytics YOLO model trained to detect licence plates."""
 
-    def __init__(self, weights: str, conf_threshold: float = 0.4):
+    def __init__(self, weights: str, conf_threshold: float = 0.4, device: str = "", imgsz: int = 640):
         if not Path(weights).exists():
             raise FileNotFoundError(
                 f"YOLO plate weights not found at '{weights}'. Train or download a "
@@ -29,11 +29,13 @@ class PlateDetector:
             )
         from ultralytics import YOLO
 
-        self.model = YOLO(weights)
+        # .pt, .onnx, .engine (TensorRT), *_openvino_model/, *_ncnn_model/ all load the same way
+        self.model = YOLO(weights, task="detect")
         self.conf = conf_threshold
+        self.opts = {"imgsz": imgsz, **({"device": device} if device else {})}
 
     def detect(self, frame) -> list[Detection]:
-        result = self.model(frame, conf=self.conf, verbose=False)[0]
+        result = self.model(frame, conf=self.conf, verbose=False, **self.opts)[0]
         out = []
         for box, conf in zip(result.boxes.xyxy.tolist(), result.boxes.conf.tolist()):
             x1, y1, x2, y2 = (int(v) for v in box)
@@ -73,12 +75,14 @@ class VehicleClassifier:
 class PlateTracker(PlateDetector):
     """Plate detector + ByteTrack/BoT-SORT: every plate keeps an ID while in view."""
 
-    def __init__(self, weights: str, conf_threshold: float = 0.4, tracker: str = "bytetrack.yaml"):
-        super().__init__(weights, conf_threshold)
+    def __init__(self, weights: str, conf_threshold: float = 0.4, tracker: str = "bytetrack.yaml",
+                 device: str = "", imgsz: int = 640):
+        super().__init__(weights, conf_threshold, device, imgsz)
         self.tracker = tracker
 
     def track(self, frame) -> list[tuple[int, Detection]]:
-        result = self.model.track(frame, conf=self.conf, persist=True, tracker=self.tracker, verbose=False)[0]
+        result = self.model.track(frame, conf=self.conf, persist=True, tracker=self.tracker, verbose=False,
+                                  **self.opts)[0]
         if result.boxes is None or result.boxes.id is None:
             return []
         out = []

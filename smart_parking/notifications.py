@@ -34,6 +34,8 @@ TEMPLATES = {
     "topup_receipt": "Wallet top-up of {amount} received. New balance {balance}.",
     "alert_blacklist": "ALERT {facility}: blacklisted vehicle {plate} at the entry gate ({time}).",
     "alert_full": "{facility} is full ({time}). Visitors are being turned away.",
+    "alert_camera_dark": "ALERT {facility}: camera {camera} ({gate}) stopped reporting at {last_seen}.",
+    "alert_camera_back": "{facility}: camera {camera} is back online ({time}).",
 }
 
 PHONE_CHANNELS = {"sms", "whatsapp"}

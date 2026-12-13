@@ -99,6 +99,8 @@ class DetectorConfig:
     vehicle_weights: Optional[str] = None
     conf_threshold: float = 0.4
     frame_stride: int = 2
+    device: str = ""                  # "" = auto, "cpu", "0" (first GPU), "mps"
+    imgsz: int = 640                  # inference size; must match the size an exported model was built for
 
 
 @dataclass
@@ -206,6 +208,35 @@ class SiteConfig:
 
 
 @dataclass
+class HealthConfig:
+    """Camera health as seen by the server (from heartbeats)."""
+    camera_dark_after_seconds: int = 90    # no heartbeat for this long = camera dark (alert)
+    min_fps: float = 3.0                   # below this a camera is "degraded"
+    check_interval_seconds: int = 15
+
+
+@dataclass
+class EdgeConfig:
+    """Settings for `python -m smart_parking edge` on a device beside the barrier."""
+    server_url: str = ""                    # central server, e.g. https://parking.example.com
+    api_key: str = "env:SMART_PARKING_API_KEY"
+    site: str = ""                          # site id on the server (multi-site deployments)
+    camera_id: str = ""                     # defaults to the device hostname
+    outbox: str = "data/edge_outbox.db"     # events wait here while the network is down
+    heartbeat_seconds: int = 30
+    flush_seconds: int = 5
+    offline_entry: str = "open"             # open | hold: barrier action at entry while offline
+    offline_exit: str = "hold"              # hold = attendant lets the car out; fee is settled later
+    upload_images: bool = True              # send the best frame so the review queue can show it
+    request_timeout: float = 5.0
+
+    def __post_init__(self):
+        for name in ("offline_entry", "offline_exit"):
+            if getattr(self, name) not in ("open", "hold"):
+                raise ValueError(f"edge.{name} must be 'open' or 'hold'")
+
+
+@dataclass
 class ReportConfig:
     out_dir: str = "reports"
 
@@ -227,6 +258,8 @@ class Config:
     forecast: ForecastConfig = field(default_factory=ForecastConfig)
     notifications: NotificationConfig = field(default_factory=NotificationConfig)
     security: SecurityConfig = field(default_factory=SecurityConfig)
+    health: HealthConfig = field(default_factory=HealthConfig)
+    edge: EdgeConfig = field(default_factory=EdgeConfig)
     lanes: list = field(default_factory=list)
     sites: list = field(default_factory=list)
 

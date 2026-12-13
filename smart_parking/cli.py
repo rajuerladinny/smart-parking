@@ -27,6 +27,54 @@ def _print(o: Outcome) -> None:
         print(f"  review item #{o.review_id} created")
 
 
+def _edge(args, cfg, parser) -> int:
+    import logging
+    import threading
+
+    from .edge import EdgeAgent
+    from .health import CameraStats
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.server:
+        cfg.edge.server_url = args.server
+    if getattr(args, "camera_id", None):
+        cfg.edge.camera_id = args.camera_id
+    if args.outbox:
+        cfg.edge.outbox = args.outbox
+    if not cfg.edge.server_url:
+        parser.error("set edge.server_url in config.yaml or pass --server")
+    if args.site:
+        cfg.edge.site = args.site
+    if args.cmd == "edge-status":
+        agent = EdgeAgent(cfg.edge)
+        if args.flush:
+            print(agent.flush())
+        print(json.dumps(agent.status(), indent=2))
+        return 0
+    if not cfg.lanes and not args.gate:
+        parser.error("--gate is required when no lanes are configured")
+    stats = CameraStats()
+    agent = EdgeAgent(cfg.edge, gate=args.gate, lane=args.lane, stats=stats)
+    stop = threading.Event()
+    agent.run_background(stop)
+    print(f"Edge camera {agent.camera_id} -> {agent.base} ({agent.backlog()} event(s) waiting in the outbox)")
+    try:
+        if cfg.lanes or args.track:
+            from .pipeline import process_video_tracked
+            process_video_tracked(args.source, agent, cfg, args.gate, None, _print, stats=stats, stop=stop)
+        else:
+            from .pipeline import process_video
+            process_video(args.source, args.gate, agent, cfg, None, on_outcome=_print, stats=stats, stop=stop)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        left = agent.flush()["queued"]
+        if left:
+            print(f"{left} event(s) still queued; they are sent the next time the agent runs")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="smart_parking", description="ANPR smart parking")
     p.add_argument("--config", default="config.yaml")
@@ -52,6 +100,39 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--start-time", help="ISO time the recording started (files only)")
     s.add_argument("--remote", help="send events to a central server URL instead of the local database")
     s.add_argument("--api-key", help="camera API key for --remote (or env SMART_PARKING_API_KEY)")
+
+    s = sub.add_parser("edge", help="run a camera on an edge device: buffers events offline, sends heartbeats")
+    s.add_argument("source", help="RTSP URL, camera index or video file")
+    s.add_argument("--gate", choices=["entry", "exit"],
+                   help="gate for the whole frame (not needed when lanes are configured)")
+    s.add_argument("--lane", help="lane name reported with this camera's events")
+    s.add_argument("--track", action="store_true", help="track several vehicles / lanes at once")
+    s.add_argument("--server", help="central server URL (overrides edge.server_url)")
+    s.add_argument("--camera-id", help="name shown on the dashboard (default: hostname)")
+    s.add_argument("--outbox", help="offline buffer file (one per camera; overrides edge.outbox)")
+    s = sub.add_parser("edge-status", help="show this device's offline outbox")
+    s.add_argument("--flush", action="store_true", help="try to send queued events now")
+    s.add_argument("--server")
+    s.add_argument("--outbox")
+    sub.add_parser("cameras", help="camera health as seen by the server")
+
+    s = sub.add_parser("export-model", help="export YOLO weights to ONNX / TensorRT / OpenVINO / NCNN")
+    s.add_argument("weights")
+    s.add_argument("--format", default="onnx", help="onnx | engine | openvino | ncnn | tflite | coreml")
+    s.add_argument("--imgsz", type=int, default=640)
+    s.add_argument("--half", action="store_true", help="FP16 (TensorRT / GPU)")
+    s.add_argument("--int8", action="store_true", help="INT8 quantisation (needs --data for calibration)")
+    s.add_argument("--data", help="dataset yaml with sample plate images, for INT8 calibration")
+    s.add_argument("--device", help="e.g. 0 for the first GPU, cpu")
+    s = sub.add_parser("benchmark", help="time each pipeline stage on this device")
+    s.add_argument("--frames", type=int, default=100)
+    s.add_argument("--source", help="video file or camera to read frames from (default: synthetic)")
+    s.add_argument("--weights", help="model to time (default: detector.weights)")
+    s.add_argument("--target-fps", type=float, default=10.0, help="frames per second each lane needs")
+    s.add_argument("--no-ocr", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("copy-db", help="copy all parking data to another database (e.g. SQLite -> PostgreSQL)")
+    s.add_argument("target", help="postgresql://... URL or SQLite path; must be empty")
 
     for name in ("entry", "exit"):
         s = sub.add_parser(name, help=f"record a {name} by plate (attendant / testing)")
@@ -129,7 +210,10 @@ def main(argv: list[str] | None = None) -> int:
                 print("WARNING: auth_required is on but no users exist. Create one with:\n"
                       "  python -m smart_parking user add <name> --role admin")
         import threading as _t
+        from .health import run_health_checks
         from .notifications import Dispatcher
+        _t.Thread(target=run_health_checks, args=(app.state.services, app.state.lock, stop,
+                                                  cfg.health.check_interval_seconds), daemon=True).start()
         for svc in app.state.services.values():
             dispatcher = Dispatcher(svc.conn, svc.cfg.notifications, app.state.lock)
             _t.Thread(target=dispatcher.run_forever, args=(stop,), daemon=True).start()
@@ -162,6 +246,24 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
+        return 0
+
+    if args.cmd in ("edge", "edge-status"):
+        return _edge(args, cfg, p)
+    if args.cmd == "export-model":
+        from .bench import FORMATS, export_model
+        try:
+            out = export_model(args.weights, args.format, args.imgsz, args.half, args.int8, args.device, args.data)
+        except (ValueError, FileNotFoundError, RuntimeError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        print(f"Exported {FORMATS[args.format].split(':')[0]} model: {out}\n"
+              f"Set detector.weights: {out} (and detector.imgsz: {args.imgsz}) in config.yaml")
+        return 0
+    if args.cmd == "benchmark":
+        from .bench import benchmark, format_report
+        r = benchmark(cfg, args.frames, args.source, args.weights, args.target_fps, ocr=not args.no_ocr)
+        print(json.dumps(r, indent=2) if args.json else format_report(r))
         return 0
 
     from .config import site_configs
@@ -203,6 +305,22 @@ def main(argv: list[str] | None = None) -> int:
                 from .pipeline import process_video
                 outs = process_video(args.source, args.gate, svc, cfg, _time(args.start_time), on_outcome=_print)
             print(f"{len(outs)} vehicle pass(es) processed")
+        elif args.cmd == "cameras":
+            from .health import check_cameras
+            cams = check_cameras(svc)
+            if not cams:
+                print("no cameras have reported yet")
+            for c in cams:
+                rr = f"{c['read_rate']:.0%}" if c["read_rate"] is not None else "-"
+                print(f"  {c['status']:<9} {c['camera_id']:<20} {c['gate'] or '-':<6} lane={c['lane'] or '-':<8} "
+                      f"{c['fps'] or 0:5.1f} FPS  read {rr:>4}  backlog {c['backlog'] or 0:<4} "
+                      f"seen {c['seconds_since_seen']}s ago")
+        elif args.cmd == "copy-db":
+            from .db import copy_database
+            counts = copy_database(conn, connect(args.target))
+            for table, n in counts.items():
+                print(f"  {table:<22} {n}")
+            print(f"copied {sum(counts.values())} rows")
         elif args.cmd == "entry":
             _print(svc.record_entry(manual_vote(args.plate), _time(args.time), None,
                                     args.vehicle_type, "ev" if args.ev else None))

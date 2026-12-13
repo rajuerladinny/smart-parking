@@ -1,0 +1,25 @@
+# Run the dashboard on PostgreSQL instead of SQLite (several servers can share it):
+#   POSTGRES_PASSWORD=change-me docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+# Move existing SQLite data across once with:
+#   python -m smart_parking copy-db postgresql://parking:change-me@localhost:5432/parking
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: parking
+      POSTGRES_DB: parking
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set a database password}
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U parking"]
+      interval: 5s
+      retries: 10
+  dashboard:
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      DATABASE_URL: postgresql://parking:${POSTGRES_PASSWORD}@postgres:5432/parking
+    # config.yaml must say:  database: env:DATABASE_URL  (and security.auth_database: env:DATABASE_URL)
+volumes:
+  pgdata:

@@ -1,6 +1,6 @@
 # Smart parking configuration. Times in minutes unless noted; money in `currency`.
 
-database: data/parking.db
+database: data/parking.db       # or postgresql://user:pass@host/db, or env:DATABASE_URL
 frames_dir: review_frames
 
 facility:
@@ -42,6 +42,8 @@ detector:
   vehicle_weights: yolov8n.pt        # COCO model used to tell car/bike/truck/bus (optional)
   conf_threshold: 0.4
   frame_stride: 2
+  device: ""                         # "" auto, cpu, 0 = first GPU
+  imgsz: 640                         # must match the size an exported model (.onnx/.engine) was built for
 
 matching:
   allow_fuzzy_exit: true      # accept a 1-character difference at exit, flagged for review
@@ -89,7 +91,7 @@ forecast:
 
 security:
   auth_required: false        # true = operators must log in; cameras use API keys
-  auth_database: data/control.db
+  auth_database: data/control.db   # can also be a postgresql:// URL (shared by several servers)
   session_hours: 12
 
 # Several car parks in one deployment (one dashboard with a site switcher).
@@ -97,3 +99,23 @@ security:
 sites: []
 #  - {id: mall,     name: "Phoenix Mall Parking", database: data/mall.db,     capacity: 400}
 #  - {id: hospital, name: "City Hospital Parking", database: data/hospital.db, capacity: 150, upi_vpa: hospital@upi}
+
+# Camera health seen by the server (heartbeats from camera workers / edge devices)
+health:
+  camera_dark_after_seconds: 90   # no heartbeat this long = "camera dark" alert
+  min_fps: 3.0                    # slower than this = degraded
+  check_interval_seconds: 15
+
+# Edge devices: python -m smart_parking edge <camera> --gate entry
+edge:
+  server_url: ""                  # e.g. https://parking.example.com
+  api_key: env:SMART_PARKING_API_KEY
+  site: ""                        # site id on the server, for multi-site deployments
+  camera_id: ""                   # name on the dashboard; defaults to the hostname
+  outbox: data/edge_outbox.db     # events wait here while the network is down
+  heartbeat_seconds: 30
+  flush_seconds: 5
+  offline_entry: open             # open | hold: barrier at the entry while offline
+  offline_exit: hold              # hold = attendant lets the car out, fee is settled later
+  upload_images: true             # send the best frame so the review queue shows it
+  request_timeout: 5.0

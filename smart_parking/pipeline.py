@@ -81,9 +81,26 @@ class GatePass:
         return outcome
 
 
+def _reopen(cap, source, stop=None, wait: float = 2.0):
+    """Reconnect to a live camera after the stream drops."""
+    import time
+
+    import cv2
+    cap.release()
+    while True:
+        if stop is not None and stop.wait(wait):
+            return cap
+        if stop is None:
+            time.sleep(wait)
+        cap = cv2.VideoCapture(source)
+        if cap.isOpened():
+            return cap
+
+
 def process_video(video: str, gate: str, service: ParkingService, cfg: Config,
                   start_time: Optional[datetime] = None,
-                  on_outcome: Optional[Callable[[Outcome], None]] = None) -> list[Outcome]:
+                  on_outcome: Optional[Callable[[Outcome], None]] = None,
+                  stats=None, stop=None) -> list[Outcome]:
     """Run detection + OCR over a video file (or camera index / RTSP URL).
 
     Event times are `start_time` plus the video timestamp, so a recording can
@@ -94,7 +111,8 @@ def process_video(video: str, gate: str, service: ParkingService, cfg: Config,
     from .plate_color import classify_plate_color
     from .vision import PlateDetector, PlateReader, VehicleClassifier, crop, preprocess
 
-    detector = PlateDetector(cfg.detector.weights, cfg.detector.conf_threshold)
+    detector = PlateDetector(cfg.detector.weights, cfg.detector.conf_threshold, cfg.detector.device,
+                             cfg.detector.imgsz)
     classifier = VehicleClassifier(cfg.detector.vehicle_weights) if cfg.detector.vehicle_weights else None
     reader = PlateReader()
     gate_pass = GatePass(cfg, gate, service, on_outcome)
@@ -112,9 +130,14 @@ def process_video(video: str, gate: str, service: ParkingService, cfg: Config,
     index, best_conf = 0, -1.0
     try:
         while True:
+            if stop is not None and stop.is_set():
+                break
             ok, frame = cap.read()
             if not ok:
-                break
+                if not live:
+                    break
+                cap = _reopen(cap, source, stop)  # camera dropped: keep retrying, heartbeats show 0 FPS
+                continue
             index += 1
             if index % stride:
                 continue
@@ -140,6 +163,8 @@ def process_video(video: str, gate: str, service: ParkingService, cfg: Config,
                         cv2.putText(annotated, text, (d.x1, max(d.y1 - 8, 12)),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
                         cv2.imwrite(image, annotated)
+            if stats is not None:
+                stats.frame(detected=bool(dets), read=bool(reads))
             gate_pass.observe(reads, ts, image, vtype, category)
         gate_pass.finish()
     finally:
@@ -149,7 +174,8 @@ def process_video(video: str, gate: str, service: ParkingService, cfg: Config,
 
 def process_video_tracked(video: str, service: ParkingService, cfg: Config, gate: Optional[str] = None,
                           start_time: Optional[datetime] = None,
-                          on_outcome: Optional[Callable[[Outcome], None]] = None) -> list[Outcome]:
+                          on_outcome: Optional[Callable[[Outcome], None]] = None,
+                          stats=None, stop=None) -> list[Outcome]:
     """Multi-vehicle / multi-lane version of `process_video` using object tracking.
 
     Lanes come from `config.yaml`; without lanes the whole frame is `gate`.
@@ -161,7 +187,8 @@ def process_video_tracked(video: str, service: ParkingService, cfg: Config, gate
     from .tracking import MultiLaneTracker, TrackObservation
     from .vision import PlateReader, PlateTracker, VehicleClassifier, crop, preprocess
 
-    detector = PlateTracker(cfg.detector.weights, cfg.detector.conf_threshold, cfg.tracking.tracker)
+    detector = PlateTracker(cfg.detector.weights, cfg.detector.conf_threshold, cfg.tracking.tracker,
+                            cfg.detector.device, cfg.detector.imgsz)
     classifier = VehicleClassifier(cfg.detector.vehicle_weights) if cfg.detector.vehicle_weights else None
     reader = PlateReader()
     tracker = MultiLaneTracker(cfg, service, default_gate=gate, on_outcome=on_outcome)
@@ -180,9 +207,14 @@ def process_video_tracked(video: str, service: ParkingService, cfg: Config, gate
     best: dict[int, float] = {}
     try:
         while True:
+            if stop is not None and stop.is_set():
+                break
             ok, frame = cap.read()
             if not ok:
-                break
+                if not live:
+                    break
+                cap = _reopen(cap, source, stop)  # camera dropped: keep retrying, heartbeats show 0 FPS
+                continue
             index += 1
             if index % stride:
                 continue
@@ -209,6 +241,8 @@ def process_video_tracked(video: str, service: ParkingService, cfg: Config, gate
                             cv2.polylines(annotated, [pts], True, (255, 200, 0), 2)
                         cv2.imwrite(ob.image, annotated)
                 observations.append(ob)
+            if stats is not None:
+                stats.frame(detected=bool(observations), read=any(o.text for o in observations))
             tracker.observe(processed, ts, observations)
         tracker.finish()
     finally:

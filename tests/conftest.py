@@ -36,3 +36,16 @@ MON = datetime(2026, 12, 14)
 
 def at(h, m=0, day=0):
     return MON.replace(hour=h, minute=m) + timedelta(days=day)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _drop_test_schemas():
+    """With SMART_PARKING_TEST_POSTGRES set, every ':memory:' database is a Postgres schema."""
+    yield
+    import os
+    url = os.environ.get("SMART_PARKING_TEST_POSTGRES")
+    if url:
+        import psycopg
+        with psycopg.connect(url, autocommit=True) as c:
+            for (name,) in c.execute("SELECT nspname FROM pg_namespace WHERE nspname LIKE 't\\_%'").fetchall():
+                c.execute(f'DROP SCHEMA "{name}" CASCADE')

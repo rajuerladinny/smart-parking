@@ -47,12 +47,16 @@ with tests and a working demo.
 - Dashboard login screen, role-aware controls, and admin panels for users, API keys and the audit log
 - **Moved to milestone 6:** an optional PostgreSQL backend. SQLite in WAL mode is fine for one server per site; Postgres matters once several servers share data.
 
-## Milestone 6: edge deployment and scale-out
-- Export the models to ONNX or TensorRT, with benchmarks on Jetson Orin Nano and on a Raspberry Pi 5 with a Hailo accelerator
-- Camera worker runs headless on the device and syncs to a central server, with offline buffering
-- Health monitoring for each camera: FPS, read rate and a warning when a camera goes dark
-- Optional PostgreSQL backend for deployments where several servers share data
-- **Done when:** one edge device runs two lanes in real time and survives a 10-minute network drop with no lost events.
+## ✅ Milestone 6: edge deployment and scale-out (done, PR 5)
+- `edge` command for a device beside the barrier: every event gets an id and its real time, goes into a local SQLite outbox and is sent in order. When the server can't be reached, events wait (across reboots too) and replay when it comes back. The server remembers event ids, so a resend never counts a car twice.
+- Offline barrier policy (`offline_entry: open`, `offline_exit: hold` by default). If the server later disagrees with a car let in during an outage (a blacklisted plate, say), it raises an alert.
+- The best frame is uploaded with each event, so the review queue still shows photos from remote cameras
+- Camera health: heartbeats with FPS, read rate, vehicles and outbox backlog; online / degraded / dark status; "camera dark" alert on the feed plus an operator SMS; a Cameras panel on the dashboard
+- `export-model` for ONNX, TensorRT, OpenVINO, NCNN, TFLite and Core ML, `detector.device` / `detector.imgsz`, and a `benchmark` command with per-stage p50/p95 latency and how many lanes the device can serve
+- Optional PostgreSQL backend (`database: postgresql://...`) for several servers sharing data, plus `copy-db` to move SQLite data across. CI runs the whole test suite on SQLite and on Postgres.
+- `Dockerfile.edge` (Raspberry Pi / x86, or Jetson with `BASE=ultralytics/ultralytics:latest-jetson-jetpack6`), `docker-compose.edge.yml` for two lanes on one device, `docker-compose.postgres.yml`
+- **Tested:** a 3-event outage against a real server process that was stopped and restarted (all replayed, none lost or doubled); two API servers sharing one Postgres database.
+- **Still to measure on hardware:** real FPS on a Jetson Orin Nano and a Raspberry Pi 5 + Hailo, and the 10-minute drop with two live lanes. Run `benchmark` and `edge` on the device; the numbers go here.
 
 ## Milestone 7: insights
 - Analytics for revenue per slot-hour, dwell-time distribution, peak demand and no-show rate

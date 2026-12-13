@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import csv
 import io
-import sqlite3
 from pathlib import Path
 
 TICKET_COLUMNS = ["token", "plate", "vehicle_type", "plate_category", "access_type",
@@ -24,18 +23,19 @@ QUERIES = {
     "daily_summary": ("""
         SELECT substr(entry_time, 1, 10) AS date,
                COUNT(*) AS entries,
-               SUM(status = 'exited') AS exits,
-               ROUND(COALESCE(SUM(fee), 0), 2) AS revenue_billed,
-               ROUND(COALESCE(SUM(CASE WHEN payment_status = 'paid' THEN fee END), 0), 2) AS revenue_paid,
-               SUM(payment_status = 'unpaid' AND status = 'exited') AS unpaid_exits,
-               SUM(plate_category = 'ev') AS ev_entries,
-               SUM(access_type = 'reservation') AS booked_entries,
-               SUM(access_type IN ('pass', 'vip')) AS pass_entries
-        FROM tickets GROUP BY date ORDER BY date""", SUMMARY_COLUMNS),
+               SUM(CASE WHEN status = 'exited' THEN 1 ELSE 0 END) AS exits,
+               ROUND(CAST(COALESCE(SUM(fee), 0) AS NUMERIC), 2) AS revenue_billed,
+               ROUND(CAST(COALESCE(SUM(CASE WHEN payment_status = 'paid' THEN fee END), 0) AS NUMERIC), 2)
+                   AS revenue_paid,
+               SUM(CASE WHEN payment_status = 'unpaid' AND status = 'exited' THEN 1 ELSE 0 END) AS unpaid_exits,
+               SUM(CASE WHEN plate_category = 'ev' THEN 1 ELSE 0 END) AS ev_entries,
+               SUM(CASE WHEN access_type = 'reservation' THEN 1 ELSE 0 END) AS booked_entries,
+               SUM(CASE WHEN access_type IN ('pass', 'vip') THEN 1 ELSE 0 END) AS pass_entries
+        FROM tickets GROUP BY substr(entry_time, 1, 10) ORDER BY 1""", SUMMARY_COLUMNS),
 }
 
 
-def csv_text(conn: sqlite3.Connection, name: str) -> str:
+def csv_text(conn, name: str) -> str:
     query, columns = QUERIES[name]
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -45,7 +45,7 @@ def csv_text(conn: sqlite3.Connection, name: str) -> str:
     return buf.getvalue()
 
 
-def export_csv(conn: sqlite3.Connection, out_dir: str | Path) -> dict[str, Path]:
+def export_csv(conn, out_dir: str | Path) -> dict[str, Path]:
     """Write one CSV per report to out_dir."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)

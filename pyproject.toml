@@ -1,6 +1,6 @@
 [project]
 name = "smart-parking"
-version = "0.2.0"
+version = "0.6.0"
 description = "ANPR smart parking: plate recognition, bookings, passes, dynamic pricing, UPI payments and a live dashboard"
 requires-python = ">=3.10"
 readme = "README.md"
