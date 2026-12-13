@@ -6,6 +6,7 @@ API docs are at /docs.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import threading
 from datetime import datetime
@@ -13,10 +14,11 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
-from .config import Config, load_config, secret
+from . import auth as authz
+from .config import Config, load_config, secret, site_configs
 from .gateway import RazorpayGateway, parse_webhook, verify_signature
 from .db import connect
 from .parking import Outcome, ParkingService, manual_vote
@@ -37,6 +39,8 @@ class GateRead(BaseModel):
     plate_category: Optional[str] = None
     time: Optional[datetime] = None
     image: Optional[str] = None
+    confidence: Optional[float] = Field(None, ge=0, le=1, description="vote confidence from a camera worker")
+    lane: Optional[str] = None
 
 
 class BookingIn(BaseModel):
@@ -94,6 +98,45 @@ class RefundDoneIn(BaseModel):
     provider_ref: str = ""
 
 
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
+class UserIn(BaseModel):
+    username: str
+    password: str
+    role: str = "attendant"
+    sites: str = "*"
+
+
+class UserPatch(BaseModel):
+    role: Optional[str] = None
+    active: Optional[bool] = None
+    password: Optional[str] = None
+    sites: Optional[str] = None
+
+
+class ApiKeyIn(BaseModel):
+    name: str
+    role: str = "camera"
+    sites: str = "*"
+
+
+COOKIE = "sp_session"
+
+
+class SiteProxy:
+    """Looks like a ParkingService; forwards to the site chosen for this request."""
+
+    def __init__(self, services: dict, current: contextvars.ContextVar):
+        object.__setattr__(self, "_services", services)
+        object.__setattr__(self, "_current", current)
+
+    def __getattr__(self, name):
+        return getattr(self._services[self._current.get()], name)
+
+
 def _outcome(o: Outcome) -> dict:
     d = {"status": o.status, "gate_open": o.gate_open, "message": o.message,
          "ticket": o.ticket, "review_id": o.review_id, "fee": o.fee}
@@ -102,10 +145,20 @@ def _outcome(o: Outcome) -> dict:
     return d
 
 
-def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=None) -> FastAPI:
+def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=None,
+               auth_store: Optional[authz.AuthStore] = None) -> FastAPI:
     cfg = config if isinstance(config, Config) else load_config(config)
-    conn = conn or connect(cfg.database)
-    svc = ParkingService(conn, cfg)
+    if conn is not None:  # tests / embedding: one site on the given connection
+        services = {"main": ParkingService(conn, cfg)}
+    else:
+        cfgs = site_configs(cfg)
+        multi = len(cfgs) > 1 or bool(cfg.sites)
+        services = {sid: ParkingService(connect(c.database), c, sid, multi) for sid, c in cfgs.items()}
+    default_site = next(iter(services))
+    current_site: contextvars.ContextVar[str] = contextvars.ContextVar("site", default=default_site)
+    svc = SiteProxy(services, current_site)
+    conn = services[default_site].conn
+    store = auth_store or authz.AuthStore(cfg.security.auth_database, cfg.security.session_hours)
     lock = threading.Lock()
     gw = gateway or (RazorpayGateway(cfg.payment) if cfg.payment.gateway == "razorpay" else None)
     app = FastAPI(title="Smart Parking API", version="0.2.0",
@@ -113,6 +166,52 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=N
     app.state.service = svc
     app.state.lock = lock
     app.state.conn = conn
+    app.state.services = services
+    app.state.auth = store
+    app.state.demo = False
+
+    def principal_for(headers, cookies) -> Optional[authz.Principal]:
+        if not cfg.security.auth_required:
+            return authz.ANONYMOUS_ADMIN
+        key = headers.get("x-api-key")
+        if key:
+            return store.from_api_key(key)
+        bearer = headers.get("authorization", "")
+        token = bearer[7:] if bearer.lower().startswith("bearer ") else cookies.get(COOKIE)
+        return store.from_token(token) if token else None
+
+    @app.middleware("http")
+    async def site_and_auth(request: Request, call_next):
+        site = request.query_params.get("site") or request.headers.get("x-site") or default_site
+        if site not in services:
+            return JSONResponse({"detail": f"unknown site '{site}'"}, status_code=404)
+        current_site.set(site)
+        path, method = request.url.path, request.method
+        need = authz.required_role(method, path)
+        who = await asyncio.to_thread(principal_for, request.headers, request.cookies)
+        if need is not None:
+            denied = None
+            if who is None:
+                denied = JSONResponse({"detail": "login required"}, status_code=401)
+            elif not authz.allowed(who, need) or not who.can_access_site(site):
+                denied = JSONResponse({"detail": f"{who.role} cannot do this"}, status_code=403)
+            if denied is not None:
+                if method in ("POST", "PUT", "PATCH", "DELETE"):  # record refused changes too
+                    ip = request.client.host if request.client else ""
+                    await asyncio.to_thread(store.audit, who or authz.Principal("anonymous", "", "anonymous"),
+                                            f"{method} {path}", denied.status_code,
+                                            site if len(services) > 1 else "", "denied", ip)
+                return denied
+        request.state.principal = who or authz.Principal("anonymous", "", "anonymous")
+        response = await call_next(request)
+        if method in ("POST", "PUT", "PATCH", "DELETE") and path.startswith("/api/") \
+                and path != "/api/auth/login":
+            ip = request.client.host if request.client else ""
+            global_path = path.startswith(("/api/users", "/api/api-keys", "/api/auth"))
+            await asyncio.to_thread(store.audit, request.state.principal, f"{method} {path}",
+                                    response.status_code,
+                                    site if len(services) > 1 and not global_path else "", "", ip)
+        return response
 
     def run(fn, *args, **kwargs):
         with lock:
@@ -129,7 +228,10 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=N
             return voter.result()
         if not body.plate:
             raise HTTPException(400, "plate or reads required")
-        return manual_vote(body.plate)
+        v = manual_vote(body.plate)
+        if body.confidence is not None:
+            v.confidence = body.confidence
+        return v
 
     # ---------------------------------------------------------- pages
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
@@ -142,7 +244,7 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=N
 
     @app.get("/frames/{name}", include_in_schema=False)
     def frame(name: str):
-        base = Path(cfg.frames_dir).resolve()
+        base = Path(svc.cfg.frames_dir).resolve()
         path = (base / name).resolve()
         if base not in path.parents or not path.is_file():
             raise HTTPException(404)
@@ -152,11 +254,11 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=N
     @app.post("/api/gate/entry", tags=["gates"])
     def gate_entry(body: GateRead):
         return _outcome(run(svc.record_entry, vote_for(body), body.time, body.image,
-                            body.vehicle_type, body.plate_category))
+                            body.vehicle_type, body.plate_category, body.lane))
 
     @app.post("/api/gate/exit", tags=["gates"])
     def gate_exit(body: GateRead):
-        return _outcome(run(svc.record_exit, vote_for(body), body.time, body.image))
+        return _outcome(run(svc.record_exit, vote_for(body), body.time, body.image, body.lane))
 
     @app.post("/api/tickets/{token}/manual-exit", tags=["gates"])
     def manual_exit(token: str):
@@ -191,7 +293,7 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=N
         t = run(svc.ticket, token)
         if not t or t["payment_status"] != "unpaid" or not t["fee"]:
             raise HTTPException(404, "nothing to pay")
-        uri = run(upi_uri, cfg.payment, t["fee"], t["token"], f"Parking {t['plate']}")
+        uri = run(upi_uri, svc.cfg.payment, t["fee"], t["token"], f"Parking {t['plate']}")
         return Response(qr_svg(uri), media_type="image/svg+xml")
 
     @app.post("/api/tickets/{token}/payment-link", tags=["payments"])
@@ -204,7 +306,7 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=N
             raise HTTPException(404, "nothing to pay")
         try:  # network call: keep it outside the DB lock
             return gw.create_payment_link(token, t["fee"], f"Parking {t['plate']} ({token})",
-                                          svc._contact_for_ticket(t))
+                                          svc._contact_for_ticket(t), svc.site_id if svc.multi_site else "")
         except ValueError as e:
             raise HTTPException(502, str(e))
 
@@ -222,7 +324,8 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=N
         wp = parse_webhook(payload)
         if wp is None:
             return {"status": "ignored"}
-        result = await asyncio.to_thread(run, svc.record_payment, wp.reference, "razorpay", wp.provider_ref,
+        target = services.get(wp.site) or services[default_site]
+        result = await asyncio.to_thread(run, target.record_payment, wp.reference, "razorpay", wp.provider_ref,
                                          wp.amount, body.decode(errors="replace")[:4000])
         return {"status": result["status"]}
 
@@ -273,7 +376,7 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=N
             a = run(svc.account, account_id)
             try:
                 return gw.create_payment_link(f"TOPUP-{account_id}", body.amount, f"Wallet top-up for {a['name']}",
-                                              a["phone"] or None)
+                                              a["phone"] or None, svc.site_id if svc.multi_site else "")
             except ValueError as e:
                 raise HTTPException(502, str(e))
         return run(svc.topup, account_id, body.amount, "counter")
@@ -294,7 +397,7 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=N
     @app.get("/api/config/payment", tags=["payments"])
     def payment_config():
         return {"gateway": cfg.payment.gateway if gw is not None else "none",
-                "upi": bool(cfg.payment.upi_vpa)}
+                "upi": bool(svc.cfg.payment.upi_vpa), "demo": app.state.demo}
 
     @app.post("/api/tickets/{token}/pay", tags=["payments"])
     def pay(token: str, body: PayIn = PayIn()):
@@ -348,7 +451,7 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=N
     @app.get("/api/forecast", tags=["dashboard"])
     def occupancy_forecast():
         from .forecast import forecast
-        return run(forecast, conn, cfg)
+        return run(forecast, svc.conn, svc.cfg)
 
     @app.get("/api/events", tags=["dashboard"])
     def events(after: int = 0, limit: int = Query(50, le=500)):
@@ -356,7 +459,7 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=N
 
     @app.get("/api/config/pricing", tags=["dashboard"])
     def pricing():
-        p = cfg.pricing
+        p = svc.cfg.pricing
         return {"currency": p.currency, "free_minutes": p.free_minutes,
                 "billing_unit_minutes": p.billing_unit_minutes,
                 "vehicle_types": {k: vars(v) for k, v in p.vehicle_types.items()},
@@ -368,12 +471,91 @@ def create_app(config: Config | str | Path = "config.yaml", conn=None, gateway=N
     def report(name: str):
         if name not in QUERIES:
             raise HTTPException(404)
-        return PlainTextResponse(run(csv_text, conn, name), media_type="text/csv",
+        return PlainTextResponse(run(csv_text, svc.conn, name), media_type="text/csv",
                                  headers={"Content-Disposition": f"attachment; filename={name}.csv"})
+
+    # ---------------------------------------------------------- auth & admin
+    @app.post("/api/auth/login", tags=["auth"])
+    def login(body: LoginIn, response: Response):
+        try:
+            token, who = store.login(body.username, body.password)
+        except PermissionError as e:
+            store.audit(authz.Principal(body.username[:64], "", "anonymous"), "LOGIN failed", 401)
+            raise HTTPException(401, str(e))
+        store.audit(who, "LOGIN", 200)
+        response.set_cookie(COOKIE, token, httponly=True, samesite="strict",
+                            max_age=cfg.security.session_hours * 3600)
+        return {"token": token, "user": {"name": who.name, "role": who.role, "sites": who.sites}}
+
+    @app.post("/api/auth/logout", tags=["auth"])
+    def logout(request: Request, response: Response):
+        token = request.cookies.get(COOKIE)
+        if token:
+            store.logout(token)
+        response.delete_cookie(COOKIE)
+        return {"ok": True}
+
+    @app.get("/api/auth/me", tags=["auth"])
+    def me(request: Request):
+        who = request.state.principal
+        return {"auth_required": cfg.security.auth_required, "name": who.name, "role": who.role,
+                "kind": who.kind, "sites": who.sites}
+
+    @app.get("/api/sites", tags=["sites"])
+    def sites():
+        return [{"id": sid, "name": s_.cfg.facility.name, "capacity": s_.cfg.facility.capacity}
+                for sid, s_ in services.items()]
+
+    @app.get("/api/users", tags=["admin"])
+    def users():
+        return store.users()
+
+    @app.post("/api/users", tags=["admin"])
+    def create_user(body: UserIn):
+        try:
+            return store.create_user(body.username, body.password, body.role, body.sites)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+    @app.patch("/api/users/{user_id}", tags=["admin"])
+    def update_user(user_id: int, body: UserPatch):
+        try:
+            return store.update_user(user_id, body.role, body.active, body.password, body.sites)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+    @app.get("/api/api-keys", tags=["admin"])
+    def api_keys():
+        return store.api_keys()
+
+    @app.post("/api/api-keys", tags=["admin"])
+    def create_api_key(body: ApiKeyIn):
+        try:
+            key, info = store.create_api_key(body.name, body.role, body.sites)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {**info, "key": key, "note": "Copy this key now; it will not be shown again."}
+
+    @app.delete("/api/api-keys/{key_id}", tags=["admin"])
+    def revoke_api_key(key_id: int):
+        try:
+            return store.revoke_api_key(key_id)
+        except ValueError as e:
+            raise HTTPException(404, str(e))
+
+    @app.get("/api/audit", tags=["admin"])
+    def audit(limit: int = Query(100, le=1000), actor: Optional[str] = None):
+        return store.audit_log(limit, actor)
 
     @app.websocket("/ws/events")
     async def ws_events(ws: WebSocket):
         """Pushes new events as they happen (also covers events written by camera workers)."""
+        site = ws.query_params.get("site") or default_site
+        who = principal_for(ws.headers, ws.cookies)
+        if site not in services or who is None or not authz.allowed(who, "viewer") or not who.can_access_site(site):
+            await ws.close(code=4401)
+            return
+        current_site.set(site)
         await ws.accept()
         last = int(ws.query_params.get("after", 0))
         try:

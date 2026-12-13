@@ -2,7 +2,8 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from smart_parking.config import Config, FacilityConfig, PaymentConfig, PeakWindow, PricingConfig, VehicleRate
+from smart_parking.config import (Config, FacilityConfig, PaymentConfig, PeakWindow, PricingConfig,
+                                  SecurityConfig, VehicleRate)
 from smart_parking.db import connect
 from smart_parking.parking import ParkingService
 
@@ -20,6 +21,7 @@ def cfg(tmp_path):
             ev_discount_percent=20,
         ),
         payment=PaymentConfig(upi_vpa="test@upi", payee_name="Test Parking"),
+        security=SecurityConfig(auth_database=":memory:"),
     )
 
 

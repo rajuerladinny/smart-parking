@@ -64,3 +64,38 @@ def test_forecast_endpoint(cfg):
     c.post("/api/gate/entry", json={"plate": "MH12AB1234"})
     f = c.get("/api/forecast").json()
     assert f["current"] == 1 and len(f["points"]) == cfg.forecast.horizon_hours
+
+
+def test_remote_gate_client(cfg, monkeypatch):
+    """Camera worker posting to the server through RemoteGate."""
+    import json as _json
+
+    from smart_parking import remote
+    from smart_parking.parking import manual_vote
+
+    app_client = client(cfg)
+
+    class Resp:
+        def __init__(self, r):
+            self.r = r
+
+        def read(self):
+            return self.r.content
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=10):
+        path = req.full_url.split("://", 1)[1].split("/", 1)[1]
+        r = app_client.post("/" + path, content=req.data, headers=dict(req.header_items()))
+        return Resp(r)
+
+    monkeypatch.setattr(remote.urllib.request, "urlopen", fake_urlopen)
+    gate = remote.RemoteGate("http://server", "spk_test")
+    o = gate.record_entry(manual_vote("MH12AB1234"), lane="Lane 1 (in)")
+    assert o.status == "ticket_issued" and o.ticket["entry_lane"] == "Lane 1 (in)"
+    o = gate.record_exit(manual_vote("MH12AB1234"))
+    assert o.status in ("exited", "awaiting_payment")

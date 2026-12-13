@@ -62,8 +62,20 @@
 <header>
   <h1 id="facility">Smart Parking</h1>
   <span class="live"><span class="dot" id="liveDot"></span><span id="liveText">live</span></span>
+  <select id="siteSel" style="display:none;margin-left:14px" onchange="switchSite(this.value)"></select>
   <span id="clock"></span>
+  <span id="who" class="muted" style="font-size:12px"></span>
+  <button id="logoutBtn" class="ghost" style="display:none;padding:3px 9px" onclick="logout()">Log out</button>
 </header>
+<div id="loginOverlay" style="display:none;position:fixed;inset:0;background:rgba(10,12,16,.92);z-index:50;place-items:center">
+  <form onsubmit="doLogin(event)" class="panel" style="width:320px">
+    <h2>Operator login</h2>
+    <div class="row"><input id="lgUser" placeholder="Username" autocomplete="username" style="width:100%"></div>
+    <div class="row"><input id="lgPass" type="password" placeholder="Password" autocomplete="current-password" style="width:100%"></div>
+    <div class="row"><button type="submit" style="width:100%">Log in</button></div>
+    <div id="lgErr" style="color:var(--bad);min-height:18px"></div>
+  </form>
+</div>
 <main>
   <div id="fullBanner" class="w12" style="display:none;grid-column:1/-1;padding:10px 14px;border-radius:10px;background:rgba(239,91,91,.12);border:1px solid var(--bad);color:#ffb4b4"></div>
   <section class="kpis">
@@ -98,7 +110,7 @@
     <table><thead><tr><th>Lane</th><th>Gate</th><th>Vehicles</th></tr></thead><tbody id="lanes"></tbody></table>
   </section>
 
-  <section class="panel w5">
+  <section class="panel w5" data-role="attendant">
     <h2>Gate console</h2>
     <div class="row">
       <input id="gPlate" placeholder="Plate e.g. MH12AB1234" size="18">
@@ -121,7 +133,7 @@
     <div id="reviews" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(380px,1fr));gap:10px"></div>
   </section>
 
-  <section class="panel w6">
+  <section class="panel w6" data-role="attendant">
     <h2>Pre-book a slot</h2>
     <div class="row">
       <input id="bPlate" placeholder="Plate" size="14">
@@ -134,7 +146,7 @@
     <div class="result" id="bResult"></div>
     <table style="margin-top:10px"><thead><tr><th>Code</th><th>Plate</th><th>Window</th><th>Prepaid</th><th>Status</th><th></th></tr></thead><tbody id="bookings"></tbody></table>
   </section>
-  <section class="panel w6">
+  <section class="panel w6" data-role="attendant">
     <h2>Wallet accounts · auto-pay at exit</h2>
     <div class="row">
       <input id="aName" placeholder="Name / company" size="14">
@@ -156,7 +168,7 @@
     <table><tbody id="refunds"></tbody></table>
   </section>
 
-  <section class="panel w6">
+  <section class="panel w6" data-role="admin">
     <h2>Passes, VIP &amp; blacklist</h2>
     <div class="row">
       <input id="lPlate" placeholder="Plate" size="14">
@@ -175,6 +187,27 @@
       <a href="/docs">API docs</a>
     </div>
   </section>
+
+  <section class="panel w6" data-role="admin">
+    <h2>Operators &amp; camera keys</h2>
+    <div class="row">
+      <input id="uName" placeholder="Username" size="11">
+      <input id="uPass" type="password" placeholder="Password (8+)" size="11">
+      <select id="uRole"><option>attendant</option><option>viewer</option><option>admin</option></select>
+      <button onclick="addUser()">Add user</button>
+    </div>
+    <table><thead><tr><th>User</th><th>Role</th><th>Sites</th><th>Last login</th><th></th></tr></thead><tbody id="users"></tbody></table>
+    <div class="row" style="margin-top:12px">
+      <input id="kName" placeholder="Camera name, e.g. Gate 1 cam" size="20">
+      <button class="ghost" onclick="addKey()">Create camera key</button>
+    </div>
+    <div class="result" id="kResult" style="display:none"></div>
+    <table><thead><tr><th>Key</th><th>Role</th><th>Last used</th><th></th></tr></thead><tbody id="keys"></tbody></table>
+  </section>
+  <section class="panel w6" data-role="admin">
+    <h2>Audit log</h2>
+    <div style="max-height:360px;overflow:auto"><table><thead><tr><th>When</th><th>Who</th><th>Action</th><th></th></tr></thead><tbody id="audit"></tbody></table></div>
+  </section>
 </main>
 <script>
 const $ = id => document.getElementById(id);
@@ -184,17 +217,67 @@ const money = v => new Intl.NumberFormat('en-IN', {style:'currency', currency:CU
 const hhmm = s => s ? s.slice(11,16) : '';
 const plateTag = (p, cat) => `<span class="plate ${esc(cat||'')}">${esc(p)}</span>`;
 
+let SITE = new URLSearchParams(location.search).get('site') || localStorage.getItem('sp_site') || '';
+let ME = {role: 'admin', auth_required: false};
+const RANK = {viewer: 1, attendant: 2, admin: 3};
+function withSite(path) {
+  if (!SITE) return path;
+  return path + (path.includes('?') ? '&' : '?') + 'site=' + encodeURIComponent(SITE);
+}
 async function api(path, opts = {}) {
-  const r = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts});
+  const r = await fetch(withSite(path), {headers:{'Content-Type':'application/json'}, credentials:'same-origin', ...opts});
   const body = await r.json().catch(() => ({}));
+  if (r.status === 401 && !path.startsWith('/api/auth')) { showLogin(); throw new Error('login required'); }
   if (!r.ok) throw new Error(body.detail || r.statusText);
   return body;
 }
+function showLogin() { $('loginOverlay').style.display = 'grid'; $('lgUser').focus(); }
+async function doLogin(ev) {
+  ev.preventDefault();
+  const r = await fetch('/api/auth/login', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({username:$('lgUser').value, password:$('lgPass').value})});
+  if (!r.ok) { $('lgErr').textContent = 'Invalid username or password'; return; }
+  location.reload();
+}
+async function logout() { await fetch('/api/auth/logout', {method:'POST'}); location.reload(); }
+function switchSite(id) { localStorage.setItem('sp_site', id); const u = new URL(location); u.searchParams.set('site', id); location.href = u; }
+function applyRole() {
+  document.querySelectorAll('[data-role]').forEach(el => {
+    el.style.display = RANK[ME.role] >= RANK[el.dataset.role] ? '' : 'none';
+  });
+}
+async function loadAdmin() {
+  if (ME.role !== 'admin') return;
+  const [users, keys, audit] = await Promise.all([api('/api/users'), api('/api/api-keys'), api('/api/audit?limit=40')]);
+  $('users').innerHTML = users.map(u => `<tr><td>${esc(u.username)}</td><td><span class="tag">${esc(u.role)}</span></td><td>${esc(u.sites)}</td>
+    <td class="muted">${esc((u.last_login || '—').replace('T', ' ').slice(0, 16))}</td>
+    <td>${u.active ? `<button class="ghost" onclick="setActive(${u.id}, false)">Disable</button>` : `<button class="ghost" onclick="setActive(${u.id}, true)">Enable</button>`}</td></tr>`).join('')
+    || '<tr><td colspan="5" class="muted">No users yet. Logins are off until security.auth_required is set.</td></tr>';
+  $('keys').innerHTML = keys.map(k => `<tr><td>${esc(k.name)} <span class="muted">${esc(k.prefix)}…</span></td><td><span class="tag">${esc(k.role)}</span></td>
+    <td class="muted">${esc((k.last_used || 'never').replace('T', ' ').slice(0, 16))}</td>
+    <td>${k.active ? `<button class="ghost" onclick="revokeKey(${k.id})">Revoke</button>` : '<span class="muted">revoked</span>'}</td></tr>`).join('')
+    || '<tr><td colspan="4" class="muted">No camera keys</td></tr>';
+  $('audit').innerHTML = audit.map(a => `<tr><td class="muted">${esc(a.ts.slice(5, 16).replace('T', ' '))}</td><td>${esc(a.actor)}</td>
+    <td><code>${esc(a.action)}</code>${a.site ? ` <span class="tag">${esc(a.site)}</span>` : ''}</td>
+    <td style="color:${a.status >= 400 ? 'var(--bad)' : 'var(--muted)'}">${a.status ?? ''}</td></tr>`).join('');
+}
+async function addUser() {
+  try { await api('/api/users', {method:'POST', body:JSON.stringify({username:$('uName').value, password:$('uPass').value, role:$('uRole').value})}); $('uPass').value = ''; loadAdmin(); }
+  catch (e) { alertErr(e); }
+}
+async function setActive(id, active) { try { await api(`/api/users/${id}`, {method:'PATCH', body:JSON.stringify({active})}); loadAdmin(); } catch (e) { alertErr(e); } }
+async function addKey() {
+  try { const k = await api('/api/api-keys', {method:'POST', body:JSON.stringify({name:$('kName').value || 'camera'})});
+        const el = $('kResult'); el.style.display = 'block'; el.className = 'result warn';
+        el.innerHTML = `Copy this key now, it won't be shown again:<br><code style="user-select:all">${esc(k.key)}</code>`; loadAdmin(); }
+  catch (e) { alertErr(e); }
+}
+async function revokeKey(id) { try { await api(`/api/api-keys/${id}`, {method:'DELETE'}); loadAdmin(); } catch (e) { alertErr(e); } }
 
 function frame(path) {
   if (!path) return '<div class="noimg">no photo</div>';
   const name = path.split(/[\\/]/).pop();
-  return `<img src="/frames/${encodeURIComponent(name)}" alt="plate photo" onerror="this.outerHTML='<div class=noimg>photo missing</div>'">`;
+  return `<img src="${withSite('/frames/' + encodeURIComponent(name))}" alt="plate photo" onerror="this.outerHTML='<div class=noimg>photo missing</div>'">`;
 }
 
 async function loadStats() {
@@ -275,7 +358,7 @@ async function loadParked() {
     <td>${plateTag(t.plate, t.plate_category)}</td><td>${esc(t.vehicle_type)}</td>
     <td><span class="tag ${esc(t.access_type)}">${esc(t.access_type)}</span></td>
     <td>${hhmm(t.entry_time)} <span class="muted">${esc(t.entry_time.slice(5,10))}</span></td>
-    <td><a href="/t/${esc(t.token)}" target="_blank">${esc(t.token)}</a></td>
+    <td><a href="${withSite('/t/' + esc(t.token))}" target="_blank">${esc(t.token)}</a></td>
     <td><button class="ghost" onclick="manualExit('${esc(t.token)}')">Exit</button></td></tr>`).join('')
     || '<tr><td colspan="6" class="muted">No vehicles parked</td></tr>';
 }
@@ -361,7 +444,7 @@ async function gate(kind) {
     const r = await api(`/api/gate/${kind}`, {method:'POST', body:JSON.stringify(body)});
     let html = `<b>${r.gate_open ? '🟢 Gate open' : '🔴 Gate closed'}</b> · ${esc(r.message)}`;
     if (r.fee && r.fee.total) html += `<br><span class="muted">${r.fee.units} unit(s): base ${money(r.fee.base)}, peak +${money(r.fee.peak_surcharge)}${r.fee.ev_discount ? `, EV −${money(r.fee.ev_discount)}` : ''}${r.fee.prepaid_credit ? `, prepaid −${money(r.fee.prepaid_credit)}` : ''}${r.fee.cap_savings ? `, cap −${money(r.fee.cap_savings)}` : ''}</span>`;
-    if (r.pay_url) html += `<br><a href="${r.pay_url}" target="_blank">Open UPI payment QR</a> · <button class="ghost" onclick="markPaid('${esc(r.ticket.token)}')">Mark paid</button>`;
+    if (r.pay_url) html += `<br><a href="${withSite(r.pay_url)}" target="_blank">Open UPI payment QR</a> · <button class="ghost" onclick="markPaid('${esc(r.ticket.token)}')">Mark paid</button>`;
     show('gResult', r.gate_open ? 'ok' : r.status === 'awaiting_payment' ? 'warn' : 'bad', html);
     refresh();
   } catch (e) { show('gResult', 'bad', esc(e.message)); }
@@ -405,10 +488,10 @@ async function removeList(type, plate) { try { await api(`/api/lists/${type}/${p
 function alertErr(e) { show('gResult', 'bad', esc(e.message)); }
 
 let pending = null;
-function refresh() { clearTimeout(pending); pending = setTimeout(() => Promise.all([loadStats(), loadParked(), loadReviews(), loadBookings(), loadLists(), loadAccounts(), loadPayments()]).catch(console.error), 150); }
+function refresh() { clearTimeout(pending); pending = setTimeout(() => Promise.all([loadStats(), loadParked(), loadReviews(), loadBookings(), loadLists(), loadAccounts(), loadPayments(), loadAdmin()]).catch(console.error), 150); }
 
 function connect(after) {
-  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/events?after=${after}`);
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/events?after=${after}${SITE ? '&site=' + encodeURIComponent(SITE) : ''}`);
   ws.onopen = () => { $('liveDot').className = 'dot'; $('liveText').textContent = 'live'; };
   ws.onmessage = m => { addEvents(JSON.parse(m.data).events, true); refresh(); };
   ws.onclose = () => { $('liveDot').className = 'dot off'; $('liveText').textContent = 'reconnecting…'; setTimeout(() => connect(lastId()), 3000); };
@@ -417,6 +500,16 @@ let LAST = 0; const lastId = () => LAST;
 const origAdd = addEvents; addEvents = (ev, f) => { if (ev.length) LAST = Math.max(LAST, ev[ev.length-1].id); origAdd(ev, f); };
 
 (async function init() {
+  ME = await api('/api/auth/me');
+  if (ME.auth_required && ME.kind === 'anonymous') { showLogin(); return; }
+  if (ME.auth_required) { $('who').textContent = `${ME.name} · ${ME.role}`; $('logoutBtn').style.display = ''; }
+  applyRole();
+  const sites = await api('/api/sites');
+  if (!sites.some(x => x.id === SITE)) SITE = sites[0].id;
+  if (sites.length > 1) {
+    $('siteSel').style.display = '';
+    $('siteSel').innerHTML = sites.map(x => `<option value="${esc(x.id)}" ${x.id === SITE ? 'selected' : ''}>${esc(x.name)}</option>`).join('');
+  } else SITE = '';
   const p = await api('/api/config/pricing');
   const opts = Object.keys(p.vehicle_types).map(t => `<option>${esc(t)}</option>`).join('');
   $('gType').innerHTML = opts; $('bType').innerHTML = opts;

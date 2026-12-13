@@ -28,6 +28,7 @@ class WebhookPayment:
     provider_ref: str     # Razorpay payment id
     amount: float         # rupees
     event: str
+    site: str = ""        # site id (multi-site deployments)
 
 
 def verify_signature(body: bytes, signature: str, webhook_secret: str) -> bool:
@@ -44,14 +45,17 @@ def parse_webhook(payload: dict) -> Optional[WebhookPayment]:
     payment = (p.get("payment") or {}).get("entity") or {}
     if event == "payment_link.paid":
         link = (p.get("payment_link") or {}).get("entity") or {}
-        ref = link.get("reference_id") or (link.get("notes") or {}).get("reference")
+        notes = link.get("notes") or {}
+        ref = notes.get("reference") or link.get("reference_id")
     elif event in ("payment.captured", "order.paid"):
-        ref = (payment.get("notes") or {}).get("reference")
+        notes = payment.get("notes") or {}
+        ref = notes.get("reference")
     else:
         return None
     if not ref or not payment.get("id"):
         return None
-    return WebhookPayment(ref, payment["id"], round(payment.get("amount", 0) / 100.0, 2), event)
+    site = notes.get("site") or (payment.get("notes") or {}).get("site") or ""
+    return WebhookPayment(ref, payment["id"], round(payment.get("amount", 0) / 100.0, 2), event, site)
 
 
 class RazorpayGateway:
@@ -78,14 +82,19 @@ class RazorpayGateway:
         return data
 
     def create_payment_link(self, reference: str, amount: float, description: str,
-                            phone: Optional[str] = None) -> dict:
+                            phone: Optional[str] = None, site: str = "") -> dict:
+        notes = {"reference": reference}
+        callback = f"{self.cfg.public_url.rstrip('/')}/t/{reference}"
+        if site:
+            notes["site"] = site
+            callback += f"?site={site}"
         body = {
             "amount": int(round(amount * 100)),
             "currency": "INR",
-            "reference_id": reference,
+            "reference_id": f"{site}-{reference}" if site else reference,
             "description": description[:2048],
-            "notes": {"reference": reference},
-            "callback_url": f"{self.cfg.public_url.rstrip('/')}/t/{reference}",
+            "notes": notes,
+            "callback_url": callback,
             "callback_method": "get",
         }
         if phone:

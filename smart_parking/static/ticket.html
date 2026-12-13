@@ -26,10 +26,12 @@
 <div class="card" id="card"><div class="body">Loading…</div></div>
 <script>
 const token = location.pathname.split('/').pop();
+const SITE_Q = new URLSearchParams(location.search).get('site');
+const q = SITE_Q ? `?site=${encodeURIComponent(SITE_Q)}` : '';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = s => s ? new Date(s).toLocaleString([], {dateStyle:'medium', timeStyle:'short'}) : '—';
 async function load() {
-  const r = await fetch(`/api/tickets/${encodeURIComponent(token)}`);
+  const r = await fetch(`/api/tickets/${encodeURIComponent(token)}${q}`);
   if (!r.ok) { document.getElementById('card').innerHTML = '<div class="body">Ticket not found.</div>'; return; }
   const t = await r.json();
   const money = v => new Intl.NumberFormat('en-IN', {style:'currency', currency:t.currency || 'INR'}).format(v || 0);
@@ -37,13 +39,13 @@ async function load() {
   let status, extra = '';
   if (t.status === 'parked') {
     status = `<div class="status parked">Parked · current estimate ${money(fb.total)}</div>`;
-    extra = `<div class="qr"><img src="/api/tickets/${esc(t.token)}/qr.svg" alt="ticket QR"></div><p class="note">Show this if the camera can't read your plate.</p>`;
+    extra = `<div class="qr"><img src="/api/tickets/${esc(t.token)}/qr.svg${q}" alt="ticket QR"></div><p class="note">Show this if the camera can't read your plate.</p>`;
   } else if (t.payment_status === 'unpaid') {
     status = `<div class="total">${money(t.fee)}</div><div class="status due">Scan with any UPI app to pay</div>`;
-    extra = `<div class="qr"><img src="/api/tickets/${esc(t.token)}/payment-qr.svg" alt="UPI payment QR"></div>
+    extra = `<div class="qr"><img src="/api/tickets/${esc(t.token)}/payment-qr.svg${q}" alt="UPI payment QR"></div>
              <p class="note">GPay · PhonePe · Paytm · BHIM</p>
              ${GATEWAY !== 'none' ? '<button onclick="payOnline()">Pay online (UPI, card, netbanking)</button>' : ''}
-             <button onclick="pay()" style="background:#6b7280">Simulate payment (demo)</button>`;
+             ${DEMO ? '<button onclick="pay()" style="background:#6b7280">Simulate payment (demo)</button>' : ''}`;
   } else {
     status = `<div class="total">${money(t.fee)}</div><div class="status paid">${t.payment_status === 'free' ? 'No charge' : 'Paid'} · have a safe trip</div>`;
   }
@@ -61,14 +63,15 @@ async function load() {
       ${(fb.notes || []).length ? `<p class="note">${fb.notes.map(esc).join(' · ')}</p>` : ''}<hr>${extra}</div>`;
 }
 let GATEWAY = 'none';
-fetch('/api/config/payment').then(r => r.json()).then(c => { GATEWAY = c.gateway; load(); });
+let DEMO = false;
+fetch('/api/config/payment' + q).then(r => r.json()).then(c => { GATEWAY = c.gateway; DEMO = c.demo; load(); });
 async function payOnline() {
-  const r = await fetch(`/api/tickets/${encodeURIComponent(token)}/payment-link`, {method:'POST'});
+  const r = await fetch(`/api/tickets/${encodeURIComponent(token)}/payment-link${q}`, {method:'POST'});
   const d = await r.json();
   if (r.ok && d.url) location.href = d.url; else alert(d.detail || 'Online payment unavailable');
 }
 async function pay() {
-  await fetch(`/api/tickets/${encodeURIComponent(token)}/pay`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({payment_ref:'demo-upi'})});
+  await fetch(`/api/tickets/${encodeURIComponent(token)}/pay${q}`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({payment_ref:'demo-upi'})});
   load();
 }
 load(); setInterval(load, 15000);
