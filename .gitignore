@@ -6,3 +6,6 @@ reports/
 review_frames/
 models/*.pt
 .pytest_cache/
+
+# Local notes passed between AI coding tools
+/HANDOFF.md
